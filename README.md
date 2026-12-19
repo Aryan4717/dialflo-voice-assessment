@@ -230,27 +230,36 @@ Tests use `pytest` and FastAPI's `TestClient` (backed by `httpx`).
 
 ## Docker & Docker Compose
 
-The `Dockerfile` uses `python:3.12-slim-bookworm` with a strict `.dockerignore` (excluding `.venv/`, `.git/`, `.cache/`, `evaluation/`, `tests/`, `frontend/`, and `.env*`), installs `ffmpeg` and `libsndfile1`, installs CPU-only PyTorch/TorchAudio wheels plus pinned `requirements.txt`, runs as non-root user `appuser` (`10001:10001`), and executes `uvicorn app.main:app`. `docker-compose.yml` mounts a persistent `model_cache` volume at `/app/.cache` (and ephemeral `tmpfs` at `/tmp`) so downloaded model weights persist across restarts without persisting uploaded audio or requiring credentials.
+The application runs as two lightweight services over an isolated bridge network (`voice_net`) with zero unnecessary databases or queues:
+- **`api`** (`Dockerfile`, `python:3.12-slim-bookworm`, non-root `10001:10001`, port `8000`): Runs FastAPI + FFmpeg + SpeechBrain + ECAPA Gender, persists only downloaded pretrained weights in `model_cache:/app/.cache`, and uses ephemeral `tmpfs` `/tmp` so uploaded caller audio is never stored on disk.
+- **`frontend`** (`frontend/Dockerfile`, `node:22-alpine` -> `nginx:1.27-alpine`, port `3000`): Serves the built React/Vite dashboard and reverse-proxies `/analyze`, `/healthz`, `/readyz`, and `/ws/` to `http://api:8000` (waits on `api` via `depends_on: condition: service_healthy`).
 
 ```bash
-# Build and start the API container (downloads & caches model weights on first boot)
+# Build and start both backend and frontend services
 docker compose up --build
 
-# Or pre-bake pretrained weights into the image for zero-cold-start deployments:
-docker build --build-arg PRELOAD_MODELS=true -t voice-attribute-api:latest .
-
-# Run in detached mode
+# Or start in detached mode
 docker compose up --build -d
 
-# Stop and remove containers (keep cached weights volume)
+# Inspect service health and logs
+docker compose ps
+docker compose logs -f api frontend
+
+# Stop services cleanly (retains cached model weights in model_cache volume)
 docker compose down
+
+# Stop and also remove the cached model weights volume
+docker compose down -v
 ```
 
-Verify the containerized service:
+Once running:
+- Dashboard UI: `http://localhost:3000`
+- Proxied API health & readiness: `http://localhost:3000/healthz` and `http://localhost:3000/readyz`
+- Direct API docs: `http://localhost:8000/docs`
 
+Optional build-time model preloading (for air-gapped / zero-cold-start images):
 ```bash
-curl http://localhost:8000/healthz
-curl http://localhost:8000/readyz
+docker compose build --build-arg PRELOAD_MODELS=true api
 ```
 
 ---

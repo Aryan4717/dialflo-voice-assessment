@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.*
+src/__tests__/
+*.md
+Dockerfile*
+.dockerignore
