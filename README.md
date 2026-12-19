@@ -76,11 +76,24 @@ Dockerfile, docker-compose.yml, requirements.txt
 
 ## Running it
 
+### Prerequisites
+
+- **Python 3.12** (aligned with `Dockerfile`; Python 3.9 is not compatible with the pinned NumPy/PyTorch/SpeechBrain stack)
+- **FFmpeg** (required system dependency for decoding uploaded/browser audio formats such as WAV, MP3, WebM/Opus):
+  - macOS: `brew install ffmpeg`
+  - Debian/Ubuntu: `sudo apt-get install -y ffmpeg libsndfile1`
+
+### Local setup
+
 ```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload       # on :8000
 # then POST an audio file to /analyze, and build your UI against it
 ```
+
+Optional cache environment variables are listed in `.env.example` (`HF_HOME`, `TORCH_HOME`, `SPEECHBRAIN_CACHE_DIR`, `HF_HUB_DISABLE_TELEMETRY`). No credentials or machine-specific paths are required.
 
 ## Suggested tools
 
