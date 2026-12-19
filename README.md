@@ -359,3 +359,79 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
 ---
 
 *Assessment Gemini CLI gateway setup instructions remain in [SETUP.md](SETUP.md).*
+
+---
+
+## End-to-End System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Client["Caller / Browser"]
+        UI["React 19 + Vite Dashboard<br/>(Upload Dropzone & MediaRecorder Mic)"]
+        WSC["WebSocket / HTTP Client"]
+    end
+
+    subgraph Compose["Docker Compose Network (voice_net)"]
+        subgraph Frontend["frontend Container (nginx:1.27-alpine · :3000)"]
+            SPA["Static SPA Bundle (/usr/share/nginx/html)"]
+            Proxy["Nginx Reverse Proxy<br/>/analyze · /healthz · /readyz · /ws/<br/>(26m limit, no disk buffering)"]
+        end
+
+        subgraph Backend["api Container (python:3.12-slim · non-root 10001 · :8000)"]
+            API["FastAPI + Uvicorn (app/main.py)<br/>GET /healthz · GET /readyz<br/>POST /analyze · WS /ws/analyze<br/>Threadpool + Async Timeouts"]
+            Stream["StreamingSession (app/streaming.py)<br/>Chunk Reordering · Memory Caps<br/>6s Sliding Window · InferenceSnapshot"]
+
+            subgraph Pre["Shared Ephemeral Audio Pipeline (In-Memory)"]
+                Decode["app/audio.py<br/>FFmpeg Pipe (+ 0o600 tmpfs fallback)<br/>SciPy Polyphase -> 16 kHz Mono float32"]
+                Qual["app/quality.py<br/>RMS · VAD · Clipping · SNR · Flatness<br/>-> good | degraded | insufficient"]
+            end
+
+            subgraph Infer["Independent Inference Coordinator (app/inference.py)"]
+                Gate{"quality ==<br/>insufficient?"}
+                Lang["app/language.py<br/>SpeechBrain VoxLingua107 ECAPA<br/>log-softmax -> exp() · min_conf=0.45 · margin=0.05"]
+                Gen["app/gender.py<br/>JaesungHuh/voice-gender-classifier (MIT)<br/>logits -> softmax · min_conf=0.60 / 0.75"]
+                Age["age_bracket<br/>(Out of Scope -> unknown, 0.0)"]
+            end
+
+            Resp["Pydantic v2 Schema Guard (app/models.py)<br/>AnalyzeResponse / WS partial & final events<br/>contact_id · gender · age_bracket · language · processing_ms · audio_quality"]
+        end
+
+        Cache[("model_cache Volume<br/>/app/.cache (HF & SpeechBrain weights)<br/>No caller audio persisted")]
+    end
+
+    subgraph Eval["Offline Evaluation Harness (evaluation/scripts/)"]
+        Loader["dataset_loader.py<br/>Common Voice (CC0) & VoxCeleb (test split)"]
+        Metrics["metrics.py & report.py<br/>Accuracy · Macro F1 · Coverage · ECE · Brier"]
+        Reports[("evaluation/reports/<br/>JSON & Terminal Summaries")]
+    end
+
+    UI --> SPA
+    UI --> WSC
+    WSC -->|"HTTP / Multipart / WS"| Proxy
+    Proxy -->|"http://api:8000"| API
+
+    API -->|"POST /analyze"| Decode
+    API -->|"WS /ws/analyze"| Stream
+    Stream --> Decode
+    Decode --> Qual
+    Qual --> Gate
+
+    Gate -->|"Yes (Skip Models)"| Resp
+    Gate -->|"No (Shared AudioData)"| Lang
+    Gate -->|"No (Shared AudioData)"| Gen
+    Gate -->|"No"| Age
+
+    Lang -->|"ISO-639 or unknown"| Resp
+    Gen -->|"male | female | unknown"| Resp
+    Age --> Resp
+
+    Cache -.->|"Preloaded once at startup"| Lang
+    Cache -.->|"Preloaded once at startup"| Gen
+    Resp -->|"JSON / WS Event"| Proxy --> WSC
+
+    Loader --> Decode
+    Loader --> Metrics
+    Lang -.-> Metrics
+    Gen -.-> Metrics
+    Metrics --> Reports
+```
