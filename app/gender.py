@@ -45,8 +45,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_GENDER_MODEL_SOURCE = "JaesungHuh/voice-gender-classifier"
 DEFAULT_GENDER_DEVICE = "cpu"
 DEFAULT_GENDER_MIN_CONFIDENCE = 0.60
+DEFAULT_GENDER_DEGRADED_MIN_CONFIDENCE = 0.75
 
+OutputScoreKind = Literal["logits", "probabilities"]
 GenderLabel = Literal["male", "female", "unknown"]
+_ALLOWED_GENDER_CATEGORIES: frozenset[str] = frozenset({"male", "female"})
 _INDEX_TO_GENDER: dict[int, Literal["male", "female"]] = {0: "male", 1: "female"}
 
 
@@ -185,16 +188,33 @@ class ECAPA_gender(nn.Module, PyTorchModelHubMixin):
 
 @dataclass(frozen=True, slots=True)
 class GenderConfig:
-    """Configurable options for perceived vocal gender classification."""
+    """Configurable options for perceived vocal gender classification.
+
+    Note on thresholds:
+      - In 2-class softmax (`p_male + p_female = 1.0`), `min_confidence = 0.60`
+        implies at least a `0.20` margin between classes (`0.60` vs `0.40`).
+      - `degraded_min_confidence = 0.75` raises the evidence bar on `degraded`
+        audio (noisy, quiet, short, or mildly clipped) where formant cues are
+        partially masked.
+      - `output_kind = "logits"` reflects `ECAPA_gender.forward()`, which returns
+        raw unnormalized logits from `fc7 = nn.Linear(192, 2)` and therefore
+        requires `softmax` conversion.
+    """
 
     model_source: str = DEFAULT_GENDER_MODEL_SOURCE
     cache_dir: str = field(default_factory=_default_cache_dir)
     device: str = DEFAULT_GENDER_DEVICE
     min_confidence: float = DEFAULT_GENDER_MIN_CONFIDENCE
+    degraded_min_confidence: float = DEFAULT_GENDER_DEGRADED_MIN_CONFIDENCE
+    output_kind: OutputScoreKind = "logits"
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.min_confidence <= 1.0):
             raise ValueError(f"min_confidence must be in [0.0, 1.0], got {self.min_confidence}")
+        if not (0.0 <= self.degraded_min_confidence <= 1.0):
+            raise ValueError(
+                f"degraded_min_confidence must be in [0.0, 1.0], got {self.degraded_min_confidence}"
+            )
 
     @classmethod
     def from_env(cls) -> GenderConfig:
@@ -203,7 +223,56 @@ class GenderConfig:
             cache_dir=_default_cache_dir(),
             device=os.getenv("GENDER_DEVICE", DEFAULT_GENDER_DEVICE),
             min_confidence=float(os.getenv("GENDER_MIN_CONFIDENCE", str(DEFAULT_GENDER_MIN_CONFIDENCE))),
+            degraded_min_confidence=float(
+                os.getenv("GENDER_DEGRADED_MIN_CONFIDENCE", str(DEFAULT_GENDER_DEGRADED_MIN_CONFIDENCE))
+            ),
         )
+
+
+def _validate_gender_category(raw_category: object) -> Literal["male", "female"] | None:
+    """Validate that a model output label is one of the allowed binary categories."""
+    if not isinstance(raw_category, str):
+        return None
+    normalized = raw_category.strip().lower()
+    if normalized in _ALLOWED_GENDER_CATEGORIES:
+        return normalized  # type: ignore[return-value]
+    return None
+
+
+def _scores_from_model_output(
+    row: torch.Tensor,
+    *,
+    output_kind: OutputScoreKind = "logits",
+) -> tuple[float, float, tuple[float, float] | None] | None:
+    """Convert raw model outputs to `(p_male, p_female, raw_logits)` only when needed.
+
+    - If `output_kind == "logits"`: applies `torch.softmax(row, dim=-1)`.
+    - If `output_kind == "probabilities"`: validates probabilities lie in `[0, 1]`
+      and sum to ~`1.0` without applying a second redundant softmax.
+    Returns `None` if scores are non-finite or out of valid bounds.
+    """
+    if row.ndim != 1 or row.numel() != 2 or not torch.isfinite(row).all():
+        return None
+
+    if output_kind == "logits":
+        raw_logits = (round(float(row[0].item()), 6), round(float(row[1].item()), 6))
+        probs = torch.softmax(row, dim=-1)
+        if not torch.isfinite(probs).all():
+            return None
+        p0, p1 = float(probs[0].item()), float(probs[1].item())
+    elif output_kind == "probabilities":
+        raw_logits = None
+        p0, p1 = float(row[0].item()), float(row[1].item())
+        if not (0.0 <= p0 <= 1.0 and 0.0 <= p1 <= 1.0):
+            return None
+        if abs((p0 + p1) - 1.0) > 1e-2:
+            return None
+    else:
+        return None
+
+    if not (math.isfinite(p0) and math.isfinite(p1)) or not (0.0 <= p0 <= 1.0 and 0.0 <= p1 <= 1.0):
+        return None
+    return p0, p1, raw_logits
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +317,8 @@ class GenderClassifier:
         cache_dir: str | None = None,
         device: str | None = None,
         min_confidence: float | None = None,
+        degraded_min_confidence: float | None = None,
+        output_kind: OutputScoreKind | None = None,
         config: GenderConfig | None = None,
     ) -> None:
         base = config or GenderConfig.from_env()
@@ -256,6 +327,12 @@ class GenderClassifier:
             cache_dir=cache_dir or base.cache_dir,
             device=device or base.device,
             min_confidence=min_confidence if min_confidence is not None else base.min_confidence,
+            degraded_min_confidence=(
+                degraded_min_confidence
+                if degraded_min_confidence is not None
+                else base.degraded_min_confidence
+            ),
+            output_kind=output_kind or base.output_kind,
         )
         self.source = self.config.model_source
         self.cache_dir = self.config.cache_dir
@@ -303,67 +380,80 @@ class GenderClassifier:
                 logger.exception("Failed to initialize gender classification model")
                 return False
 
-    def _run_model(self, waveform_16k: np.ndarray) -> GenderPrediction:
+    def _run_model(self, waveform_16k: np.ndarray, *, audio_quality: str = "good") -> GenderPrediction:
         wav_tensor = torch.from_numpy(np.ascontiguousarray(waveform_16k, dtype=np.float32)).unsqueeze(0)
         if self.device != "cpu":
             wav_tensor = wav_tensor.to(self.device)
 
         with torch.inference_mode():
-            logits = self._model(wav_tensor)
+            raw_output = self._model(wav_tensor)
 
-        if not isinstance(logits, torch.Tensor) or logits.ndim != 2 or logits.shape[0] < 1 or logits.shape[1] != 2:
+        if not isinstance(raw_output, torch.Tensor) or raw_output.ndim != 2 or raw_output.shape[0] < 1:
             return _unknown_gender("invalid_model_output")
 
-        row_logits = logits[0]
-        if not torch.isfinite(row_logits).all():
+        parsed = _scores_from_model_output(raw_output[0], output_kind=self.config.output_kind)
+        if parsed is None:
             return _unknown_gender("invalid_model_output")
 
-        probs = torch.softmax(row_logits, dim=-1)
-        if not torch.isfinite(probs).all():
-            return _unknown_gender("invalid_model_output")
-
-        p_male = float(probs[0].item())
-        p_female = float(probs[1].item())
+        p_male, p_female, raw_logits = parsed
         scores = {
             "male": round(p_male, 6),
             "female": round(p_female, 6),
         }
-        raw_logits = (round(float(row_logits[0].item()), 6), round(float(row_logits[1].item()), 6))
 
-        top_idx = int(torch.argmax(probs).item())
-        raw_label: GenderLabel = _INDEX_TO_GENDER.get(top_idx, "unknown")
-        raw_conf = float(max(0.0, min(1.0, float(probs[top_idx].item()))))
+        label_map = getattr(self._model, "pred2gender", _INDEX_TO_GENDER)
+        top_idx = 0 if p_male >= p_female else 1
+        raw_category = label_map.get(top_idx) if isinstance(label_map, dict) else _INDEX_TO_GENDER.get(top_idx)
+        validated_label = _validate_gender_category(raw_category)
+        if validated_label is None:
+            logger.warning("Rejected invalid gender output category=%r", raw_category)
+            return _unknown_gender("invalid_output_category", scores=scores, raw_logits=raw_logits)
 
-        if raw_label == "unknown":
-            return _unknown_gender("invalid_model_output")
+        raw_conf = p_male if top_idx == 0 else p_female
+        required_conf = (
+            max(self.config.min_confidence, self.config.degraded_min_confidence)
+            if audio_quality == "degraded"
+            else self.config.min_confidence
+        )
 
-        if raw_conf < self.config.min_confidence:
+        if raw_conf < required_conf:
+            reason = "low_quality_uncertain" if audio_quality == "degraded" else "below_confidence_threshold"
             logger.info(
-                "Uncertain perceived gender prediction (candidate=%s confidence=%.4f < min_confidence=%.2f); returning unknown",
-                raw_label,
+                "Abstaining on perceived gender prediction (candidate=%s confidence=%.4f < required=%.2f quality=%s); returning unknown",
+                validated_label,
                 raw_conf,
-                self.config.min_confidence,
+                required_conf,
+                audio_quality,
             )
             return _unknown_gender(
-                "below_confidence_threshold",
-                raw_gender=raw_label,
+                reason,
+                raw_gender=validated_label,
                 raw_confidence=raw_conf,
                 scores=scores,
                 raw_logits=raw_logits,
             )
 
         return GenderPrediction(
-            gender=raw_label,
+            gender=validated_label,
             confidence=raw_conf,
             scores=scores,
             raw_logits=raw_logits,
-            raw_gender=raw_label,
+            raw_gender=validated_label,
             raw_confidence=raw_conf,
             rejection_reason=None,
         )
 
-    def predict(self, wave: np.ndarray, sr: int = TARGET_SR) -> GenderPrediction:
+    def predict(
+        self,
+        wave: np.ndarray,
+        sr: int = TARGET_SR,
+        *,
+        audio_quality: str = "good",
+    ) -> GenderPrediction:
         """Estimate perceived vocal gender from a waveform, returning `'unknown'` when unreliable."""
+        if audio_quality == "insufficient":
+            return _unknown_gender("insufficient_audio_quality")
+
         if self._model is None:
             if not self.load():
                 return _unknown_gender("model_unavailable")
@@ -383,7 +473,7 @@ class GenderClassifier:
             if standardized.size == 0:
                 return _unknown_gender("empty_waveform")
 
-            return self._run_model(standardized)
+            return self._run_model(standardized, audio_quality=audio_quality)
         except Exception:
             logger.exception("Gender inference failed")
             return _unknown_gender("inference_error")
@@ -392,4 +482,8 @@ class GenderClassifier:
         """Run inference directly on shared preprocessing `AudioData`."""
         if audio_data.quality == "insufficient":
             return _unknown_gender("insufficient_audio_quality")
-        return self.predict(audio_data.waveform, audio_data.sample_rate)
+        return self.predict(
+            audio_data.waveform,
+            audio_data.sample_rate,
+            audio_quality=audio_data.quality,
+        )

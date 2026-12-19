@@ -158,8 +158,66 @@ def test_gender_classifier_low_confidence_and_insufficient_audio_gating(monkeypa
     assert fake.calls == 1  # model not called on insufficient audio
 
     monkeypatch.setenv("GENDER_MIN_CONFIDENCE", "0.75")
+    monkeypatch.setenv("GENDER_DEGRADED_MIN_CONFIDENCE", "0.85")
     cfg = GenderConfig.from_env()
     assert cfg.min_confidence == 0.75
+    assert cfg.degraded_min_confidence == 0.85
+
+
+def test_gender_classifier_degraded_audio_requires_higher_confidence():
+    clf = GenderClassifier(min_confidence=0.60, degraded_min_confidence=0.75)
+    # Logits [0.8, 0.0] -> softmax ~ [0.690, 0.310] -> passes 'good' (>= 0.60), abstains on 'degraded' (< 0.75)
+    clf._model = _FakeGenderModel(logits=(0.8, 0.0))
+
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    good_pred = clf.predict_audio(
+        AudioData(waveform=wave, sample_rate=TARGET_SR, duration_sec=1.0, quality="good")
+    )
+    assert good_pred.gender == "male"
+    assert 0.65 < good_pred.confidence < 0.72
+
+    degraded_pred = clf.predict_audio(
+        AudioData(waveform=wave, sample_rate=TARGET_SR, duration_sec=1.0, quality="degraded")
+    )
+    assert degraded_pred.gender == "unknown"
+    assert degraded_pred.confidence == 0.0
+    assert degraded_pred.rejection_reason == "low_quality_uncertain"
+
+    # High confidence on degraded audio (>= 0.75) is still accepted
+    clf._model = _FakeGenderModel(logits=(0.0, 2.0))  # ~0.8808 female
+    strong_degraded = clf.predict_audio(
+        AudioData(waveform=wave, sample_rate=TARGET_SR, duration_sec=1.0, quality="degraded")
+    )
+    assert strong_degraded.gender == "female"
+    assert strong_degraded.confidence > 0.85
+
+
+def test_gender_classifier_probability_mode_and_category_validation():
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+
+    # When output_kind="probabilities", no second softmax should distort [0.15, 0.85]
+    prob_clf = GenderClassifier(min_confidence=0.60, output_kind="probabilities")
+    prob_clf._model = _FakeGenderModel(logits=(0.15, 0.85))
+    pred = prob_clf.predict(wave, TARGET_SR)
+    assert pred.gender == "female"
+    assert abs(pred.confidence - 0.85) < 1e-6
+    assert pred.raw_logits is None
+
+    # Invalid probability distribution (does not sum to 1 or negative) -> rejected
+    prob_clf._model = _FakeGenderModel(logits=(0.9, 0.9))
+    assert prob_clf.predict(wave, TARGET_SR).gender == "unknown"
+    prob_clf._model = _FakeGenderModel(logits=(-0.2, 1.2))
+    assert prob_clf.predict(wave, TARGET_SR).gender == "unknown"
+
+    # Invalid output category in pred2gender -> rejected
+    cat_clf = GenderClassifier()
+    bad_cat_model = _FakeGenderModel(logits=(2.0, 0.0))
+    bad_cat_model.pred2gender = {0: "invalid_label", 1: "female"}  # type: ignore[attr-defined]
+    cat_clf._model = bad_cat_model
+    bad_cat_pred = cat_clf.predict(wave, TARGET_SR)
+    assert bad_cat_pred.gender == "unknown"
+    assert bad_cat_pred.confidence == 0.0
+    assert bad_cat_pred.rejection_reason == "invalid_output_category"
 
 
 def test_real_gender_classifier_with_cached_weights():
