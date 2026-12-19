@@ -272,9 +272,11 @@ Clients can stream audio chunks continuously over `WS /ws/analyze` without break
 
 #### Server -> Client Events
 - **`connected`:** `{ "event": "connected", "contact_id": "...", "max_chunk_bytes": 1048576, "max_session_bytes": 26214400, "sample_rate": 16000 }`
-- **`status`:** `{ "event": "status", "status": "configured|buffering|reset", "contact_id": "...", "chunks_received": 1, "buffered_bytes": 6400, "buffered_duration_sec": 0.2 }`
-- **`partial` / `final`:** Same attribute contract as `AnalyzeResponse` (`contact_id`, `gender`, `age_bracket`, `language`, `processing_ms`, `audio_quality`) plus `event`, `chunks_received`, and `buffered_duration_sec`.
-- **`error`:** `{ "event": "error", "code": "invalid_json|invalid_message|unsupported_message_type|empty_chunk|chunk_too_large|session_limit_exceeded|invalid_pcm_chunk|decode_error|processing_timeout", "message": "...", "contact_id": "..." }`
+- **`status`:** `{ "event": "status", "status": "configured|buffering|analyzing|inference_in_progress|reset", "contact_id": "...", "chunks_received": 1, "buffered_bytes": 6400, "buffered_duration_sec": 0.2 }`
+  - `analyzing`: emitted immediately before progressive inference starts.
+  - `inference_in_progress`: emitted if a new chunk arrives while an inference job is already running for this client (prevents overlapping jobs).
+- **`partial` / `final`:** Same attribute contract as `AnalyzeResponse` (`contact_id`, `gender`, `age_bracket`, `language`, `processing_ms`, `audio_quality`) plus `event` (`"partial"` or `"final"`), `is_final` (`false` for intermediate, `true` for end-of-stream), `chunks_received`, and `buffered_duration_sec`. Buffers are cleared automatically after `"final"` completes or on disconnect.
+- **`error`:** `{ "event": "error", "code": "invalid_json|invalid_message|unsupported_message_type|empty_chunk|chunk_too_large|session_limit_exceeded|buffer_limit_exceeded|duplicate_or_stale_chunk|invalid_pcm_chunk|decode_error|inference_error|processing_timeout", "message": "...", "contact_id": "..." }`
 
 ### Evaluation Harness & Dataset Requirements (**Planned — Bonus**)
 - **Planned Design:** An offline evaluation script that runs the inference pipeline against labeled public speech datasets and reports classification accuracy, per-class metrics, latency distribution, and confidence calibration.

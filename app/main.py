@@ -49,6 +49,7 @@ from app.models import (
     ReadinessResponse,
 )
 from app.streaming import (
+    InferenceSnapshot,
     StreamProtocolError,
     StreamingSession,
     WsAudioChunkMessage,
@@ -373,12 +374,116 @@ async def analyze(
 
 @app.websocket("/ws/analyze")
 async def websocket_analyze(websocket: WebSocket) -> None:
-    """Stream continuous audio chunks over WebSocket with non-blocking inference."""
+    """Stream continuous audio chunks over WebSocket with non-overlapping progressive inference."""
     await websocket.accept()
     session = StreamingSession()
+    send_lock = asyncio.Lock()
+    inference_task: asyncio.Task[None] | None = None
     logger.info("WebSocket connected contact_id=%s", session.contact_id)
 
-    await websocket.send_json(
+    async def _send_json_safe(payload: dict) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
+    async def _cancel_active_inference() -> None:
+        nonlocal inference_task
+        if inference_task is not None and not inference_task.done():
+            inference_task.cancel()
+            try:
+                await inference_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        inference_task = None
+
+    async def _run_progressive_job(snapshot: InferenceSnapshot) -> None:
+        try:
+            partial_event = await asyncio.wait_for(
+                run_in_threadpool(session.analyze_snapshot, snapshot, predictor, final=False),
+                timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
+            )
+            await _send_json_safe(partial_event)
+        except asyncio.CancelledError:
+            raise
+        except StreamProtocolError as exc:
+            logger.warning(
+                "WebSocket progressive error contact_id=%s code=%s",
+                session.contact_id,
+                exc.code,
+            )
+            await _send_json_safe(
+                {
+                    "event": "error",
+                    "code": exc.code,
+                    "message": exc.message,
+                    "contact_id": session.contact_id,
+                }
+            )
+        except TimeoutError:
+            logger.error("WebSocket progressive timeout contact_id=%s", session.contact_id)
+            await _send_json_safe(
+                {
+                    "event": "error",
+                    "code": "processing_timeout",
+                    "message": "Streaming audio processing timed out",
+                    "contact_id": session.contact_id,
+                }
+            )
+        except Exception:
+            logger.exception("WebSocket progressive inference failed contact_id=%s", session.contact_id)
+            await _send_json_safe(
+                {
+                    "event": "error",
+                    "code": "inference_error",
+                    "message": "Language inference failed",
+                    "contact_id": session.contact_id,
+                }
+            )
+
+    async def _handle_post_chunk() -> None:
+        nonlocal inference_task
+        if not session.should_run_progressive_inference():
+            await _send_json_safe(
+                {
+                    "event": "status",
+                    "status": "buffering",
+                    "contact_id": session.contact_id,
+                    "chunks_received": session.chunks_received,
+                    "buffered_bytes": session.buffered_bytes,
+                    "buffered_duration_sec": round(session.buffered_duration_sec, 3),
+                }
+            )
+            return
+
+        if inference_task is not None and not inference_task.done():
+            # Prevent duplicate or overlapping inference jobs for the same client
+            await _send_json_safe(
+                {
+                    "event": "status",
+                    "status": "inference_in_progress",
+                    "contact_id": session.contact_id,
+                    "chunks_received": session.chunks_received,
+                    "buffered_bytes": session.buffered_bytes,
+                    "buffered_duration_sec": round(session.buffered_duration_sec, 3),
+                }
+            )
+            return
+
+        snapshot = session.snapshot_for_inference(final=False)
+        await _send_json_safe(
+            {
+                "event": "status",
+                "status": "analyzing",
+                "contact_id": session.contact_id,
+                "chunks_received": snapshot.chunks_received,
+                "buffered_bytes": session.buffered_bytes,
+                "buffered_duration_sec": round(session.buffered_duration_sec, 3),
+            }
+        )
+        inference_task = asyncio.create_task(_run_progressive_job(snapshot))
+
+    await _send_json_safe(
         {
             "event": "connected",
             "contact_id": session.contact_id,
@@ -405,8 +510,9 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                     parsed = parse_ws_control_payload(payload)
 
                     if isinstance(parsed, WsStartMessage):
+                        await _cancel_active_inference()
                         session.configure(parsed)
-                        await websocket.send_json(
+                        await _send_json_safe(
                             {
                                 "event": "status",
                                 "status": "configured",
@@ -418,8 +524,9 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                         )
                     elif isinstance(parsed, WsControlMessage):
                         if parsed.type == "reset":
+                            await _cancel_active_inference()
                             session.reset_buffers()
-                            await websocket.send_json(
+                            await _send_json_safe(
                                 {
                                     "event": "status",
                                     "status": "reset",
@@ -430,11 +537,25 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                                 }
                             )
                         else:  # "end"
+                            if inference_task is not None and not inference_task.done():
+                                try:
+                                    await inference_task
+                                except Exception:
+                                    pass
+                            inference_task = None
+
+                            final_snapshot = session.snapshot_for_inference(final=True)
                             final_event = await asyncio.wait_for(
-                                run_in_threadpool(session.analyze_buffered, predictor, final=True),
+                                run_in_threadpool(
+                                    session.analyze_snapshot,
+                                    final_snapshot,
+                                    predictor,
+                                    final=True,
+                                ),
                                 timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
                             )
-                            await websocket.send_json(final_event)
+                            await _send_json_safe(final_event)
+                            session.reset_buffers()
                     elif isinstance(parsed, WsAudioChunkMessage):
                         raw = decode_base64_chunk(parsed.data, max_chunk_bytes=session.max_chunk_bytes)
                         session.append_chunk(
@@ -444,44 +565,12 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                             sample_rate=parsed.sample_rate,
                             channels=parsed.channels,
                         )
-                        if session.should_run_progressive_inference():
-                            partial_event = await asyncio.wait_for(
-                                run_in_threadpool(session.analyze_buffered, predictor, final=False),
-                                timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
-                            )
-                            await websocket.send_json(partial_event)
-                        else:
-                            await websocket.send_json(
-                                {
-                                    "event": "status",
-                                    "status": "buffering",
-                                    "contact_id": session.contact_id,
-                                    "chunks_received": session.chunks_received,
-                                    "buffered_bytes": session.buffered_bytes,
-                                    "buffered_duration_sec": round(session.buffered_duration_sec, 3),
-                                }
-                            )
+                        await _handle_post_chunk()
 
                 elif message.get("bytes") is not None:
                     raw = message["bytes"]
                     session.append_chunk(raw)
-                    if session.should_run_progressive_inference():
-                        partial_event = await asyncio.wait_for(
-                            run_in_threadpool(session.analyze_buffered, predictor, final=False),
-                            timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
-                        )
-                        await websocket.send_json(partial_event)
-                    else:
-                        await websocket.send_json(
-                            {
-                                "event": "status",
-                                "status": "buffering",
-                                "contact_id": session.contact_id,
-                                "chunks_received": session.chunks_received,
-                                "buffered_bytes": session.buffered_bytes,
-                                "buffered_duration_sec": round(session.buffered_duration_sec, 3),
-                            }
-                        )
+                    await _handle_post_chunk()
                 else:
                     raise StreamProtocolError("invalid_message_type", "Unsupported WebSocket frame type")
 
@@ -491,7 +580,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                     session.contact_id,
                     exc.code,
                 )
-                await websocket.send_json(
+                await _send_json_safe(
                     {
                         "event": "error",
                         "code": exc.code,
@@ -501,7 +590,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                 )
             except TimeoutError:
                 logger.error("WebSocket inference timeout contact_id=%s", session.contact_id)
-                await websocket.send_json(
+                await _send_json_safe(
                     {
                         "event": "error",
                         "code": "processing_timeout",
@@ -511,7 +600,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                 )
             except Exception:
                 logger.exception("WebSocket processing error contact_id=%s", session.contact_id)
-                await websocket.send_json(
+                await _send_json_safe(
                     {
                         "event": "error",
                         "code": "internal_error",
@@ -522,5 +611,6 @@ async def websocket_analyze(websocket: WebSocket) -> None:
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected contact_id=%s", session.contact_id)
     finally:
+        await _cancel_active_inference()
         session.clear()
         logger.info("WebSocket session cleaned up contact_id=%s", session.contact_id)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from dataclasses import dataclass
 import logging
 import os
 import time
@@ -152,6 +153,17 @@ def _looks_like_container_header(raw: bytes) -> bool:
 
 
 _PendingChunk = tuple[bytes, StreamAudioFormat | None, int | None, int | None]
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceSnapshot:
+    """Immutable buffer snapshot passed safely to threadpool inference."""
+
+    audio_format: StreamAudioFormat
+    sample_rate: int
+    chunks_received: int
+    pcm_samples: np.ndarray | None = None
+    encoded_bytes: bytes | None = None
 
 
 class StreamingSession:
@@ -386,18 +398,44 @@ class StreamingSession:
             return False
         return (self._total_pcm_seconds - self._last_inferred_seconds) >= self.infer_step_seconds
 
-    def analyze_buffered(self, predictor: Predictor, *, final: bool = False) -> dict:
-        """Run shared preprocessing + attribute inference synchronously (for threadpool)."""
-        t0 = time.perf_counter()
+    def snapshot_for_inference(self, *, final: bool = False) -> InferenceSnapshot:
+        """Capture an immutable buffer snapshot so threadpool inference never races with chunk writes."""
         if final:
             self.flush_pending()
+        if self.audio_format == "encoded":
+            return InferenceSnapshot(
+                audio_format="encoded",
+                sample_rate=self.sample_rate,
+                chunks_received=self.chunks_received,
+                encoded_bytes=b"".join(self._encoded_chunks),
+            )
+        self._last_inferred_seconds = self._total_pcm_seconds
+        return InferenceSnapshot(
+            audio_format=self.audio_format,
+            sample_rate=self.sample_rate,
+            chunks_received=self.chunks_received,
+            pcm_samples=self._pcm_buffer.copy(),
+        )
+
+    def analyze_snapshot(
+        self,
+        snapshot: InferenceSnapshot,
+        predictor: Predictor,
+        *,
+        final: bool = False,
+    ) -> dict:
+        """Run shared preprocessing + attribute inference on an immutable snapshot."""
+        t0 = time.perf_counter()
+        event_name = "final" if final else "partial"
 
         audio_data: AudioData
-        if self.audio_format == "encoded":
-            combined_bytes = b"".join(self._encoded_chunks)
+        if snapshot.audio_format == "encoded":
+            combined_bytes = snapshot.encoded_bytes or b""
             if not combined_bytes:
                 return self._insufficient_event(
-                    event="final" if final else "partial",
+                    event=event_name,
+                    is_final=final,
+                    chunks_received=snapshot.chunks_received,
                     processing_ms=0,
                     duration_sec=0.0,
                 )
@@ -410,37 +448,47 @@ class StreamingSession:
                 if final:
                     return self._insufficient_event(
                         event="final",
+                        is_final=True,
+                        chunks_received=snapshot.chunks_received,
                         processing_ms=processing_ms,
                         duration_sec=0.0,
                     )
-                # Incomplete encoded container mid-stream -> wait for remaining chunks
                 return {
                     "event": "status",
                     "status": "buffering",
                     "contact_id": self.contact_id,
-                    "chunks_received": self.chunks_received,
-                    "buffered_bytes": self.buffered_bytes,
+                    "chunks_received": snapshot.chunks_received,
+                    "buffered_bytes": len(combined_bytes),
                     "buffered_duration_sec": 0.0,
                     "incomplete_segment": True,
                 }
         else:
-            if self._pcm_buffer.size == 0:
+            pcm = snapshot.pcm_samples
+            if pcm is None or pcm.size == 0:
                 return self._insufficient_event(
-                    event="final" if final else "partial",
+                    event=event_name,
+                    is_final=final,
+                    chunks_received=snapshot.chunks_received,
                     processing_ms=0,
                     duration_sec=0.0,
                 )
-            audio_data = preprocess_waveform(self._pcm_buffer, orig_sr=self.sample_rate, target_sr=TARGET_SR)
-            self._last_inferred_seconds = self._total_pcm_seconds
+            audio_data = preprocess_waveform(pcm, orig_sr=snapshot.sample_rate, target_sr=TARGET_SR)
 
         if audio_data.quality == "insufficient":
             return self._insufficient_event(
-                event="final" if final else "partial",
+                event=event_name,
+                is_final=final,
+                chunks_received=snapshot.chunks_received,
                 processing_ms=int((time.perf_counter() - t0) * 1000),
                 duration_sec=audio_data.duration_sec,
             )
 
-        attrs = predictor.predict_audio(audio_data)
+        try:
+            attrs = predictor.predict_audio(audio_data)
+        except Exception as exc:
+            logger.exception("Streaming inference failed contact_id=%s", self.contact_id)
+            raise StreamProtocolError("inference_error", "Language inference failed") from exc
+
         processing_ms = int((time.perf_counter() - t0) * 1000)
 
         def _to_validatable(val: object) -> object:
@@ -466,12 +514,26 @@ class StreamingSession:
             )
 
         payload = validated.model_dump()
-        payload["event"] = "final" if final else "partial"
-        payload["chunks_received"] = self.chunks_received
+        payload["event"] = event_name
+        payload["is_final"] = final
+        payload["chunks_received"] = snapshot.chunks_received
         payload["buffered_duration_sec"] = round(audio_data.duration_sec, 3)
         return payload
 
-    def _insufficient_event(self, *, event: str, processing_ms: int, duration_sec: float) -> dict:
+    def analyze_buffered(self, predictor: Predictor, *, final: bool = False) -> dict:
+        """Convenience wrapper snapshotting current buffers and analyzing them."""
+        snapshot = self.snapshot_for_inference(final=final)
+        return self.analyze_snapshot(snapshot, predictor, final=final)
+
+    def _insufficient_event(
+        self,
+        *,
+        event: str,
+        is_final: bool,
+        chunks_received: int,
+        processing_ms: int,
+        duration_sec: float,
+    ) -> dict:
         validated = AnalyzeResponse(
             contact_id=self.contact_id,
             gender=GenderAttribute(),
@@ -482,6 +544,7 @@ class StreamingSession:
         )
         payload = validated.model_dump()
         payload["event"] = event
-        payload["chunks_received"] = self.chunks_received
+        payload["is_final"] = is_final
+        payload["chunks_received"] = chunks_received
         payload["buffered_duration_sec"] = round(duration_sec, 3)
         return payload
