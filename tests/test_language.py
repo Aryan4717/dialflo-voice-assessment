@@ -15,7 +15,7 @@ import torch
 
 from app.audio import TARGET_SR, ingest_audio
 from app.inference import Predictor
-from app.language import LanguageIdentifier
+from app.language import LanguageIdentifier, _compute_confidence_from_log_score
 import app.main as main_module
 from app.main import app
 
@@ -255,3 +255,120 @@ def test_real_speech_recording_english_identification():
     assert body["audio_quality"] == "good"
     assert body["language"]["prediction"] == "en"
     assert body["language"]["confidence"] > 0.5
+
+
+class _RawScoreClassifier:
+    """Mock returning arbitrary raw log-softmax tensors to test score validation."""
+
+    def __init__(self, out_prob: torch.Tensor, score: torch.Tensor, index: torch.Tensor, text_lab: list[str]) -> None:
+        self._out_prob = out_prob
+        self._score = score
+        self._index = index
+        self._text_lab = text_lab
+        self.hparams = SimpleNamespace(
+            label_encoder=SimpleNamespace(
+                ind2lab={20: "en: English", 34: "hi: Hindi"}
+            )
+        )
+
+    def classify_batch(self, wavs: torch.Tensor):
+        return self._out_prob, self._score, self._index, self._text_lab
+
+
+def test_confidence_conversion_valid_scores():
+    conf, log_val, valid = _compute_confidence_from_log_score(float(np.log(0.75)))
+    assert valid is True
+    assert abs(conf - 0.75) < 1e-6
+    assert log_val is not None
+
+    # Exact log(1.0) = 0.0 and tiny float rounding +1e-7 remain valid and clamp to 1.0
+    conf_zero, _, valid_zero = _compute_confidence_from_log_score(0.0)
+    assert valid_zero is True
+    assert conf_zero == 1.0
+
+    conf_eps, _, valid_eps = _compute_confidence_from_log_score(1e-7)
+    assert valid_eps is True
+    assert conf_eps == 1.0
+
+    identifier = LanguageIdentifier()
+    identifier._classifier = _FakeClassifier(label="en: English", top_idx=20, top_prob=0.82)
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    pred = identifier.predict(wave, TARGET_SR)
+    assert pred.language == "en"
+    assert abs(pred.confidence - 0.82) < 1e-4
+    assert pred.low_confidence is False
+    assert pred.score_meaning == "uncalibrated_softmax_posterior"
+    assert pred.margin is not None and pred.margin > 0.7
+
+
+@pytest.mark.parametrize(
+    "bad_score",
+    [float("nan"), float("inf"), float("-inf"), 1.5],
+)
+def test_invalid_and_non_finite_scores_return_unknown(bad_score):
+    # Direct unit test on helper
+    conf, log_val, valid = _compute_confidence_from_log_score(bad_score)
+    assert valid is False
+    assert conf == 0.0
+    assert log_val is None
+
+    # End-to-end inside LanguageIdentifier
+    probs = torch.full((1, 107), float(np.log(0.005)), dtype=torch.float32)
+    probs[0, 20] = float(np.log(0.5))
+    identifier = LanguageIdentifier()
+    identifier._classifier = _RawScoreClassifier(
+        out_prob=probs,
+        score=torch.tensor([bad_score], dtype=torch.float32),
+        index=torch.tensor([20], dtype=torch.long),
+        text_lab=["en: English"],
+    )
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    pred = identifier.predict(wave, TARGET_SR)
+    assert pred.language == "unknown"
+    assert pred.confidence == 0.0
+    assert pred.low_confidence is True
+    assert pred.top_scores == {}
+
+
+def test_nan_in_out_prob_tensor_handled_gracefully():
+    probs = torch.full((1, 107), float(np.log(0.005)), dtype=torch.float32)
+    probs[0, 5] = float("nan")
+    identifier = LanguageIdentifier()
+    identifier._classifier = _RawScoreClassifier(
+        out_prob=probs,
+        score=torch.tensor([float(np.log(0.6))], dtype=torch.float32),
+        index=torch.tensor([20], dtype=torch.long),
+        text_lab=["en: English"],
+    )
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    pred = identifier.predict(wave, TARGET_SR)
+    assert pred.language == "unknown"
+    assert pred.confidence == 0.0
+    assert pred.low_confidence is True
+
+
+def test_low_confidence_prediction_is_flagged_and_preserves_contract():
+    identifier = LanguageIdentifier(low_confidence_threshold=0.45)
+    identifier._classifier = _FakeClassifier(label="hi: Hindi", top_idx=34, top_prob=0.28)
+
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    pred = identifier.predict(wave, TARGET_SR)
+    assert pred.language == "hi"
+    assert abs(pred.confidence - 0.28) < 1e-4
+    assert pred.low_confidence is True
+
+    # Configurable stricter threshold flags 0.75 as low confidence
+    strict_identifier = LanguageIdentifier(low_confidence_threshold=0.85)
+    strict_identifier._classifier = _FakeClassifier(label="en: English", top_idx=20, top_prob=0.75)
+    strict_pred = strict_identifier.predict(wave, TARGET_SR)
+    assert strict_pred.language == "en"
+    assert strict_pred.low_confidence is True
+
+    # API response contract remains intact
+    predictor = Predictor(language_identifier=identifier)
+    attrs = predictor.predict(wave, TARGET_SR)
+    assert attrs["language"].prediction == "hi"
+    assert abs(attrs["language"].confidence - 0.28) < 1e-4
+    assert attrs["gender"].prediction == "unknown"
+    assert attrs["age_bracket"].prediction == "unknown"
+

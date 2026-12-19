@@ -270,7 +270,14 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
 - **Clipping (`QUALITY_CLIPPING_AMPLITUDE=0.99`, `QUALITY_DEGRADED_CLIPPING_RATIO=0.01`, `QUALITY_MAX_CLIPPING_RATIO=0.15`):** Over 1% clipped samples degrades harmonic/formant cues; over 15% renders the signal `insufficient`.
 - **Background Noise & Speech Band (`QUALITY_MIN_SNR_DB=8.0`, `QUALITY_INSUFFICIENT_SNR_DB=2.5`, `QUALITY_DEGRADED_FLATNESS=0.45`, `QUALITY_INSUFFICIENT_FLATNESS=0.50`, `QUALITY_MIN_SPEECH_BAND_RATIO=0.35`, `QUALITY_INSUFFICIENT_SPEECH_BAND_RATIO=0.15`):** Separates voiced speech (80–4000 Hz, low spectral flatness) from low-SNR environments, broadband white noise, and out-of-band hum.
 
-## A note
+## Language Confidence Score (`app/language.py`)
+
+`speechbrain/lang-id-voxlingua107-ecapa` uses `speechbrain.lobes.models.Xvector.Classifier`, whose final layer is `Softmax(apply_log=True)`. Thus `classify_batch()` emits log-softmax scores (`<= 0.0`). `app/language.py` validates finiteness/range and converts the top score via `exp(score)` into `[0.0, 1.0]`.
+
+- **What it represents:** An **uncalibrated softmax posterior score** produced by the model across the 107 VoxLingua107 classes—not a statistically calibrated guarantee of accuracy.
+- **Invalid/non-finite scores:** `NaN`, `+/-Inf`, or out-of-range positive log scores are rejected and fall back to `language="unknown"` with `confidence=0.0`.
+- **Low-confidence detection:** Predictions below `LANGUAGE_LOW_CONFIDENCE_THRESHOLD` (default `0.45`) are flagged internally as `low_confidence=True` and logged while keeping the `AnalyzeResponse` API contract consistent.
+
 ## Troubleshooting
 
 - **`numpy==2.1.3` / `torch` fails to install or `python3 --version` shows Python 3.9:**
