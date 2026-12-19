@@ -1,18 +1,21 @@
-"""Audio loading, validation, decoding, and quality assessment helpers.
+"""Audio loading, validation, decoding, normalization, and quality assessment helpers.
 
-Designed to be reusable across both HTTP multipart uploads (`POST /analyze`)
-and future WebSocket chunked streaming without writing permanent files to disk.
+Designed to be reusable across HTTP multipart uploads (`POST /analyze`),
+future WebSocket chunked streaming, and multiple downstream models (language,
+gender, etc.) without writing permanent files to disk or coupling to ML runtime code.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 import os
 import shutil
 import subprocess
 import tempfile
 
 import numpy as np
+from scipy import signal
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +33,8 @@ _DEGRADED_CLIPPING_RATIO = 0.01
 _MIN_SNR_DB = 8.0
 
 _NON_AUDIO_MAGIC_PREFIXES: tuple[bytes, ...] = (
-    b"\x89PNG\r\n\x1a\n",  # PNG image
-    b"\xff\xd8\xff",       # JPEG image
+    b"\x89PNG\x0d\x0a\x1a\x0a",  # PNG image
+    b"\xff\xd8\xff",             # JPEG image
     b"GIF87a",             # GIF image
     b"GIF89a",             # GIF image
     b"%PDF-",              # PDF document
@@ -45,7 +48,7 @@ _NON_AUDIO_MAGIC_PREFIXES: tuple[bytes, ...] = (
 
 
 class AudioValidationError(ValueError):
-    """Raised when uploaded bytes cannot be validated or decoded as audio."""
+    """Raised when uploaded bytes or waveforms cannot be validated or decoded."""
 
 
 class EmptyAudioError(AudioValidationError):
@@ -64,12 +67,22 @@ class CorruptedAudioError(AudioValidationError):
     """Raised when an audio container/stream is corrupted or truncated."""
 
 
+class InvalidWaveformError(AudioValidationError):
+    """Raised when a waveform array has invalid shape, dtype, sample rate, or non-finite values."""
+
+
 @dataclass(frozen=True, slots=True)
 class AudioData:
+    """Standardized 16 kHz mono float32 waveform and acoustic metadata."""
+
     waveform: np.ndarray
     sample_rate: int
     duration_sec: float
     quality: str
+    num_samples: int = 0
+    channels: int = 1
+    rms: float = 0.0
+    peak: float = 0.0
 
 
 def _has_known_non_audio_magic(raw: bytes) -> bool:
@@ -163,18 +176,119 @@ def validate_audio_bytes(raw: bytes, max_bytes: int = MAX_AUDIO_BYTES) -> None:
         raise UnsupportedAudioError("Uploaded content is not a supported audio format")
 
 
+def _to_float32_samples(wave: np.ndarray) -> np.ndarray:
+    """Convert supported integer or floating PCM samples to nominal [-1.0, 1.0] float32."""
+    if not isinstance(wave, np.ndarray):
+        raise InvalidWaveformError("Waveform must be a numpy.ndarray")
+    if wave.size == 0:
+        raise InvalidWaveformError("Waveform is empty")
+    if wave.ndim not in (1, 2):
+        raise InvalidWaveformError(f"Waveform must be 1D or 2D, got {wave.ndim}D")
+
+    dtype = wave.dtype
+    if dtype == np.uint8:
+        return ((wave.astype(np.float32) - 128.0) / 128.0)
+    if dtype == np.int8:
+        return wave.astype(np.float32) / 128.0
+    if dtype == np.int16:
+        return wave.astype(np.float32) / 32768.0
+    if dtype == np.int32:
+        return wave.astype(np.float32) / 2147483648.0
+    if np.issubdtype(dtype, np.floating):
+        if not np.isfinite(wave).all():
+            raise InvalidWaveformError("Waveform contains NaN or Inf values")
+        out = wave.astype(np.float32, copy=False)
+        if not np.isfinite(out).all():
+            raise InvalidWaveformError("Waveform overflows float32 finite range")
+        return out
+
+    raise InvalidWaveformError(f"Unsupported waveform dtype: {dtype}")
+
+
+def _to_mono(wave: np.ndarray, channel_axis: int | None = None) -> np.ndarray:
+    """Collapse stereo or multichannel waveforms to 1D mono by averaging channels."""
+    if wave.ndim == 1:
+        return wave
+    if wave.ndim != 2:
+        raise InvalidWaveformError(f"Expected 1D or 2D waveform, got {wave.ndim}D")
+
+    if channel_axis is not None:
+        axis = channel_axis % 2
+    elif wave.shape[0] <= 16 and wave.shape[1] > wave.shape[0]:
+        axis = 0  # (channels, samples)
+    else:
+        axis = 1  # (samples, channels)
+
+    if wave.shape[axis] == 0:
+        raise InvalidWaveformError("Waveform channel dimension is empty")
+    if wave.shape[axis] == 1:
+        return np.squeeze(wave, axis=axis)
+    return np.mean(wave, axis=axis, dtype=np.float32)
+
+
+def _resample_waveform(wave: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample 1D mono waveform from `orig_sr` to `target_sr` using polyphase filtering."""
+    gcd = math.gcd(orig_sr, target_sr)
+    up = target_sr // gcd
+    down = orig_sr // gcd
+    if max(up, down) <= 2000:
+        resampled = signal.resample_poly(wave, up, down)
+    else:
+        num_out = max(1, int(round(wave.size * float(target_sr) / float(orig_sr))))
+        resampled = signal.resample(wave, num_out)
+    return np.asarray(resampled, dtype=np.float32)
+
+
+def normalize_waveform(
+    wave: np.ndarray,
+    orig_sr: int,
+    target_sr: int = TARGET_SR,
+    channel_axis: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Standardize a waveform to mono float32 at `target_sr` in [-1.0, 1.0].
+
+    Model-independent: skips resampling when `orig_sr == target_sr` and keeps
+    quiet/silent signals unboosted so quality assessment remains accurate.
+    """
+    if orig_sr <= 0 or target_sr <= 0:
+        raise InvalidWaveformError(f"Sample rates must be positive, got orig_sr={orig_sr}, target_sr={target_sr}")
+
+    samples = _to_float32_samples(wave)
+    mono = _to_mono(samples, channel_axis=channel_axis)
+
+    if mono.size == 0 or not np.isfinite(mono).all():
+        raise InvalidWaveformError("Waveform is empty or contains non-finite values")
+
+    if orig_sr != target_sr:
+        mono = _resample_waveform(mono, orig_sr=orig_sr, target_sr=target_sr)
+        if mono.size == 0 or not np.isfinite(mono).all():
+            raise InvalidWaveformError("Resampled waveform is empty or contains non-finite values")
+
+    peak = float(np.max(np.abs(mono)))
+    if peak > 1.2:
+        # Unscaled floating-point PCM (e.g. [-32768.0, 32767.0]); scale down to [-1.0, 1.0]
+        mono = mono / peak
+    elif peak > 1.0:
+        # Clamp minor resampling/filter overshoot cleanly without distorting quiet signals
+        mono = np.clip(mono, -1.0, 1.0)
+
+    return np.ascontiguousarray(mono, dtype=np.float32), target_sr
+
+
 def load_audio(
     raw: bytes,
     target_sr: int = TARGET_SR,
     max_bytes: int = MAX_AUDIO_BYTES,
 ) -> tuple[np.ndarray, int]:
-    """Validate and decode raw audio bytes into a mono float32 waveform at `target_sr`.
+    """Validate and decode raw audio bytes into a standardized mono float32 waveform at `target_sr`.
 
-    Uses FFmpeg over in-memory pipes (`pipe:0` / `pipe:1`) by default and falls back
-    to an immediately-deleted ephemeral file only for seekable containers (such as
-    non-faststart M4A/MP4) that require random access to the `moov` atom.
+    Uses FFmpeg over in-memory pipes (`pipe:0` / `pipe:1`) by default (decoding directly
+    to mono `target_sr` float32 in one pass) and falls back to an immediately-deleted
+    ephemeral file only for seekable containers (such as non-faststart M4A/MP4).
     """
     validate_audio_bytes(raw, max_bytes=max_bytes)
+    if target_sr <= 0:
+        raise InvalidWaveformError(f"target_sr must be positive, got {target_sr}")
 
     strict = not _is_streaming_wav(raw)
     try:
@@ -202,16 +316,18 @@ def load_audio(
     if not pcm_bytes or len(pcm_bytes) % 4 != 0:
         raise CorruptedAudioError("Decoded audio stream produced no valid PCM samples")
 
-    waveform = np.frombuffer(pcm_bytes, dtype=np.float32).copy()
-    if waveform.size == 0 or not np.isfinite(waveform).all():
-        raise CorruptedAudioError("Decoded waveform is empty or contains non-finite samples")
-
-    return waveform, target_sr
+    raw_waveform = np.frombuffer(pcm_bytes, dtype=np.float32).copy()
+    try:
+        return normalize_waveform(raw_waveform, orig_sr=target_sr, target_sr=target_sr)
+    except InvalidWaveformError as exc:
+        raise CorruptedAudioError(str(exc)) from exc
 
 
 def _spectral_flatness(wave: np.ndarray) -> float:
     """Compute Wiener entropy (geometric/arithmetic mean of power spectrum) in [0, 1]."""
     n = min(wave.size, 32768)
+    if n < 16:
+        return 1.0
     segment = wave[:n].astype(np.float64)
     window = np.hanning(n)
     spectrum = np.abs(np.fft.rfft(segment * window)) ** 2
@@ -271,18 +387,56 @@ def assess_quality(wave: np.ndarray, sr: int) -> str:
     return "good"
 
 
+def preprocess_waveform(
+    wave: np.ndarray,
+    orig_sr: int,
+    target_sr: int = TARGET_SR,
+    channel_axis: int | None = None,
+) -> AudioData:
+    """Standardize an in-memory waveform and compute quality + metadata.
+
+    Reusable for WebSocket PCM streams or unit-level callers without re-decoding.
+    """
+    standardized, sr = normalize_waveform(
+        wave,
+        orig_sr=orig_sr,
+        target_sr=target_sr,
+        channel_axis=channel_axis,
+    )
+    quality = assess_quality(standardized, sr)
+    duration_sec = float(standardized.size) / float(sr)
+    rms = float(np.sqrt(np.mean(np.square(standardized, dtype=np.float64))))
+    peak = float(np.max(np.abs(standardized)))
+    return AudioData(
+        waveform=standardized,
+        sample_rate=sr,
+        duration_sec=duration_sec,
+        quality=quality,
+        num_samples=int(standardized.size),
+        channels=1,
+        rms=rms,
+        peak=peak,
+    )
+
+
 def ingest_audio(
     raw: bytes,
     target_sr: int = TARGET_SR,
     max_bytes: int = MAX_AUDIO_BYTES,
 ) -> AudioData:
-    """Reusable pipeline: validate, decode, and assess quality of raw audio bytes."""
+    """Reusable pipeline: decode, standardize to 16 kHz mono float32, and assess quality."""
     waveform, sr = load_audio(raw, target_sr=target_sr, max_bytes=max_bytes)
     quality = assess_quality(waveform, sr)
     duration_sec = float(waveform.size) / float(sr)
+    rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
+    peak = float(np.max(np.abs(waveform)))
     return AudioData(
         waveform=waveform,
         sample_rate=sr,
         duration_sec=duration_sec,
         quality=quality,
+        num_samples=int(waveform.size),
+        channels=1,
+        rms=rms,
+        peak=peak,
     )

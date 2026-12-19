@@ -15,12 +15,16 @@ import pytest
 from app.audio import (
     CorruptedAudioError,
     EmptyAudioError,
+    InvalidWaveformError,
     TARGET_SR,
     UnsupportedAudioError,
     assess_quality,
     ingest_audio,
     load_audio,
+    normalize_waveform,
+    preprocess_waveform,
 )
+import app.audio as audio_module
 import app.main as main_module
 from app.main import app
 
@@ -261,3 +265,137 @@ def test_assess_quality_tiers():
     rng = np.random.default_rng(42)
     white_noise = (0.2 * rng.standard_normal(2 * sr)).astype(np.float32)
     assert assess_quality(white_noise, sr) == "degraded"
+
+
+@pytest.mark.parametrize("orig_sr", [8000, 11025, 16000, 22050, 44100, 48000, 96000])
+def test_wav_sample_rates_convert_to_16khz_mono(orig_sr):
+    wav_bytes = _make_wav_bytes(duration_sec=2.0, sr=orig_sr, channels=1)
+    data = ingest_audio(wav_bytes)
+    assert data.sample_rate == TARGET_SR
+    assert data.channels == 1
+    assert data.waveform.dtype == np.float32
+    assert data.waveform.ndim == 1
+    assert data.num_samples == data.waveform.size
+    assert abs(data.duration_sec - 2.0) < 0.05
+    assert data.quality == "good"
+
+
+def test_stereo_and_multichannel_collapse_to_mono():
+    # Stereo WAV via FFmpeg ingestion
+    stereo_wav = _make_wav_bytes(duration_sec=2.0, sr=48000, channels=2)
+    stereo_data = ingest_audio(stereo_wav)
+    assert stereo_data.sample_rate == TARGET_SR
+    assert stereo_data.channels == 1
+    assert stereo_data.waveform.ndim == 1
+
+    # In-memory multichannel arrays: (samples, channels) and (channels, samples)
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    ch1 = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+    ch2 = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+    ch3 = np.zeros_like(t)
+
+    samples_first = np.column_stack([ch1, ch2, ch3])  # (96000, 3)
+    channels_first = np.vstack([ch1, ch2, ch3])        # (3, 96000)
+
+    d1 = preprocess_waveform(samples_first, orig_sr=sr)
+    d2 = preprocess_waveform(channels_first, orig_sr=sr)
+
+    assert d1.sample_rate == TARGET_SR
+    assert d1.channels == 1
+    assert d1.num_samples == 2 * TARGET_SR
+    assert abs(d1.duration_sec - 2.0) < 0.01
+    assert d1.quality == "good"
+    assert np.allclose(d1.waveform, d2.waveform, atol=1e-5)
+
+
+def test_different_sample_formats_and_amplitude_ranges():
+    sr = 16000
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    base = 0.5 * np.sin(2.0 * np.pi * 300.0 * t)
+
+    int16_wave = np.round(base * 32767.0).astype(np.int16)
+    int32_wave = np.round(base * 2147483647.0).astype(np.int32)
+    uint8_wave = np.round(base * 127.0 + 128.0).astype(np.uint8)
+    float64_wave = base.astype(np.float64)
+    unscaled_float = (base * 1000.0).astype(np.float32)
+    overshoot_float = (base * 2.1).astype(np.float32)  # peak = 1.05
+
+    for arr in (int16_wave, int32_wave, uint8_wave, float64_wave, unscaled_float, overshoot_float):
+        norm, out_sr = normalize_waveform(arr, orig_sr=sr, target_sr=TARGET_SR)
+        assert out_sr == TARGET_SR
+        assert norm.dtype == np.float32
+        assert norm.ndim == 1
+        assert norm.flags["C_CONTIGUOUS"]
+        assert np.isfinite(norm).all()
+        assert float(np.max(np.abs(norm))) <= 1.0
+
+
+def test_avoids_unnecessary_resampling_when_already_16khz(monkeypatch):
+    called = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("Resampling should not be invoked when orig_sr == target_sr")
+
+    monkeypatch.setattr(audio_module, "_resample_waveform", _fail_if_called)
+
+    # Both direct normalize_waveform(orig_sr=16000) and ingest_audio (FFmpeg outputs 16kHz directly)
+    wave_16k = 0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(32000, dtype=np.float32) / 16000.0)
+    data = preprocess_waveform(wave_16k, orig_sr=16000)
+    assert data.sample_rate == 16000
+    assert not called
+
+    wav_bytes = _make_wav_bytes(duration_sec=2.0, sr=44100)
+    ingested = ingest_audio(wav_bytes)
+    assert ingested.sample_rate == 16000
+    assert not called
+
+
+def test_extremely_short_waveform_handled_safely():
+    # Valid 50ms WAV upload -> decoded cleanly, flagged insufficient, no crash
+    short_wav = _make_wav_bytes(duration_sec=0.05, sr=44100)
+    data = ingest_audio(short_wav)
+    assert data.sample_rate == TARGET_SR
+    assert data.quality == "insufficient"
+    assert data.duration_sec < 0.1
+    assert data.num_samples == data.waveform.size
+
+    res = client.post("/analyze", files={"audio": ("short.wav", short_wav, "audio/wav")})
+    assert res.status_code == 200
+    assert res.json()["audio_quality"] == "insufficient"
+
+
+def test_invalid_waveforms_raise_invalid_waveform_error():
+    sr = 16000
+    valid = np.zeros(1000, dtype=np.float32)
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(np.array([], dtype=np.float32), orig_sr=sr)
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(np.array(0.5, dtype=np.float32), orig_sr=sr)  # 0D
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(np.zeros((2, 2, 100), dtype=np.float32), orig_sr=sr)  # 3D
+
+    nan_wave = valid.copy()
+    nan_wave[10] = np.nan
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(nan_wave, orig_sr=sr)
+
+    inf_wave = valid.copy()
+    inf_wave[10] = np.inf
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(inf_wave, orig_sr=sr)
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(valid, orig_sr=0)
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(valid, orig_sr=sr, target_sr=-16000)
+
+    with pytest.raises(InvalidWaveformError):
+        normalize_waveform(np.array(["a", "b"]), orig_sr=sr)
+
