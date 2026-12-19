@@ -77,3 +77,32 @@ This directory documents the publicly available speech datasets used by `evaluat
   ```bash
   export EVAL_VOXCELEB_DIR=/path/to/extracted/voxceleb
   ```
+
+---
+
+## 3. Running the Evaluation Harness
+
+Once one or both datasets have been extracted locally (datasets are never downloaded automatically):
+
+```bash
+# Run the full suite across all locally available datasets (recommended):
+.venv/bin/python evaluation/scripts/run_evaluation.py
+
+# Or evaluate a single dataset and task explicitly:
+.venv/bin/python evaluation/scripts/run_evaluation.py \
+  --dataset common_voice \
+  --task language \
+  --split test
+
+# Optional: limit sample count for a quick smoke run:
+.venv/bin/python evaluation/scripts/run_evaluation.py --max-samples 100
+```
+
+**Generated Reports (stored under `evaluation/reports/`, gitignored):**
+- `evaluation/reports/common_voice_language_<split>.json`
+- `evaluation/reports/common_voice_gender_<split>.json` (when gender labels are present)
+- `evaluation/reports/voxceleb_gender_<split>.json` (when VoxCeleb test split is present)
+- `evaluation/reports/evaluation_summary_<split>.json` (side-by-side comparison without combining datasets)
+
+Each report includes dataset & model provenance, sample/speaker counts, class distribution, accuracy, precision/recall/macro F1, per-class metrics, confusion matrix, unknown rate, coverage, selective accuracy, calibration metrics (ECE, Brier score, reliability bins, confidence distribution, accuracy by confidence band), latency percentiles (`mean`, `p50`, `p95`, `max`), and invalid/skipped sample counts.
+

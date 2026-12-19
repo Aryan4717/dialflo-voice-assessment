@@ -14,6 +14,7 @@ Calibration caveat:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -64,6 +65,7 @@ class ClassificationMetrics:
     missing_label_count: int
     correct_count: int
     unknown_count: int
+    unknown_rate: float
     accuracy: float
     coverage: float
     selective_accuracy: float | None
@@ -71,6 +73,7 @@ class ClassificationMetrics:
     macro_recall: float
     macro_f1: float
     weighted_f1: float
+    class_distribution: dict[str, int]
     per_class: dict[str, PerClassMetrics]
     confusion_matrix: ConfusionMatrixResult
 
@@ -135,10 +138,16 @@ class LatencySummary:
 @dataclass(frozen=True, slots=True)
 class EvaluationReport:
     dataset_name: str
+    dataset_version: str
     task: Literal["language", "gender"]
     split: str
+    evaluated_at: str
+    model_name: str
+    model_version: str
     speaker_independent: bool
-    unique_speakers: int
+    unique_speakers: int | None
+    total_samples: int
+    total_skipped_samples: int
     dataset_skipped_counts: dict[str, int]
     inference_skipped_counts: dict[str, int]
     classification: ClassificationMetrics
@@ -154,6 +163,10 @@ class EvaluationReport:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
         return target
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _safe_div(num: float, den: float) -> float:
@@ -181,6 +194,7 @@ def compute_classification_metrics(records: Iterable[EvaluationRecord]) -> Class
             missing_label_count=missing_label_count,
             correct_count=0,
             unknown_count=0,
+            unknown_rate=0.0,
             accuracy=0.0,
             coverage=0.0,
             selective_accuracy=None,
@@ -188,6 +202,7 @@ def compute_classification_metrics(records: Iterable[EvaluationRecord]) -> Class
             macro_recall=0.0,
             macro_f1=0.0,
             weighted_f1=0.0,
+            class_distribution={},
             per_class={},
             confusion_matrix=ConfusionMatrixResult(true_labels=(), predicted_labels=(), matrix=()),
         )
@@ -199,6 +214,7 @@ def compute_classification_metrics(records: Iterable[EvaluationRecord]) -> Class
     unknown_count = sum(1 for p in y_pred if p == "unknown")
     predicted_non_unknown = evaluated - unknown_count
 
+    unknown_rate = unknown_count / float(evaluated)
     accuracy = correct_count / float(evaluated)
     coverage = predicted_non_unknown / float(evaluated)
     selective_accuracy = (
@@ -243,12 +259,15 @@ def compute_classification_metrics(records: Iterable[EvaluationRecord]) -> Class
     macro_f1 = sum(m.f1 for m in per_class.values()) / n_cls
     weighted_f1 = sum(m.f1 * m.support for m in per_class.values()) / float(evaluated)
 
+    class_distribution = {lab: per_class[lab].support for lab in true_classes}
+
     return ClassificationMetrics(
         total_records=len(all_records),
         evaluated_samples=evaluated,
         missing_label_count=missing_label_count,
         correct_count=correct_count,
         unknown_count=unknown_count,
+        unknown_rate=round(unknown_rate, 6),
         accuracy=round(accuracy, 6),
         coverage=round(coverage, 6),
         selective_accuracy=round(selective_accuracy, 6) if selective_accuracy is not None else None,
@@ -256,6 +275,7 @@ def compute_classification_metrics(records: Iterable[EvaluationRecord]) -> Class
         macro_recall=round(macro_recall, 6),
         macro_f1=round(macro_f1, 6),
         weighted_f1=round(weighted_f1, 6),
+        class_distribution=class_distribution,
         per_class=per_class,
         confusion_matrix=ConfusionMatrixResult(
             true_labels=tuple(true_classes),

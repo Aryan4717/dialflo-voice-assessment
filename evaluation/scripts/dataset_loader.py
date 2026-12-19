@@ -113,6 +113,7 @@ class DatasetLoadResult:
     unique_speakers: int
     language_counts: dict[str, int]
     gender_counts: dict[str, int]
+    dataset_version: str = "unknown"
 
     @property
     def total_rows_seen(self) -> int:
@@ -184,6 +185,7 @@ def _summarize_and_build_result(
     root_dir: Path,
     samples: list[DatasetSample],
     skipped: list[SkippedSample],
+    dataset_version: str = "unknown",
 ) -> DatasetLoadResult:
     skip_counts: dict[str, int] = {}
     for item in skipped:
@@ -207,6 +209,7 @@ def _summarize_and_build_result(
         unique_speakers=len(speakers),
         language_counts=lang_counts,
         gender_counts=gender_counts,
+        dataset_version=dataset_version,
     )
 
 
@@ -337,11 +340,22 @@ def load_common_voice(
                     )
                 )
 
+    detected_versions = sorted(
+        {
+            part
+            for tsv_path in tsv_files
+            for part in tsv_path.parts
+            if part.startswith("cv-corpus-")
+        }
+    )
+    dataset_version = ", ".join(detected_versions) if detected_versions else "local-custom"
+
     return _summarize_and_build_result(
         dataset="common_voice",
         root_dir=resolved_dir,
         samples=samples,
         skipped=skipped,
+        dataset_version=dataset_version,
     )
 
 
@@ -530,9 +544,11 @@ def load_voxceleb(
                     )
                 )
 
+    vox_versions = [m.name.split("_", 1)[0] for m in meta_files]
     return _summarize_and_build_result(
         dataset="voxceleb",
         root_dir=resolved_dir,
         samples=samples,
         skipped=skipped,
+        dataset_version=", ".join(vox_versions),
     )
