@@ -1,16 +1,68 @@
 services:
   api:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-false}
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8000}:8000"
     environment:
       - PYTHONUNBUFFERED=1
+      - PORT=8000
       - HF_HOME=/app/.cache/huggingface
       - TORCH_HOME=/app/.cache/torch
-      - HF_HUB_DISABLE_TELEMETRY=1
       - SPEECHBRAIN_CACHE_DIR=/app/.cache/speechbrain
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
+      - LANG_MIN_CONFIDENCE=${LANG_MIN_CONFIDENCE:-0.45}
+      - LANG_MIN_MARGIN=${LANG_MIN_MARGIN:-0.05}
+      - GENDER_MIN_CONFIDENCE=${GENDER_MIN_CONFIDENCE:-0.60}
+      - GENDER_DEGRADED_MIN_CONFIDENCE=${GENDER_DEGRADED_MIN_CONFIDENCE:-0.75}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173}
     volumes:
       - model_cache:/app/.cache
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    networks:
+      - voice_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8000') + '/readyz', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_FRONTEND_API_BASE_URL:-}
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - voice_net
+    tmpfs:
+      - /var/cache/nginx:size=16m
+      - /var/run:size=4m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/healthz"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+networks:
+  voice_net:
+    driver: bridge
 
 volumes:
   model_cache:
