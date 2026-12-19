@@ -86,6 +86,18 @@ uvicorn app.main:app --reload       # on :8000
 
 `pyannote.audio` · `SpeechBrain` · `openSMILE` · `librosa` · `Whisper` · `FastAPI` · `ffmpeg` · Mozilla Common Voice · VoxCeleb — but use anything you like.
 
+## Audio Quality Assessment (`app/quality.py`)
+
+`app/quality.py` evaluates standardized 16 kHz mono waveforms with lightweight NumPy signal processing (no extra ML model or Librosa required) and classifies audio as `good`, `degraded`, or `insufficient` before inference. Recordings marked `insufficient` bypass `Predictor.predict` in `app/main.py`.
+
+All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environment variables:
+
+- **Duration (`QUALITY_MIN_DURATION_SEC=0.5`, `QUALITY_GOOD_DURATION_SEC=1.5`):** Speaker/language embeddings need >= 0.5 s of context and stabilize around >= 1.5 s.
+- **Speech Activity (`QUALITY_MIN_SPEECH_DURATION_SEC=0.4`, `QUALITY_GOOD_SPEECH_DURATION_SEC=1.0`, `QUALITY_MIN_SPEECH_RATIO=0.20`, `QUALITY_GOOD_SPEECH_RATIO=0.35`, `QUALITY_SPEECH_FRAME_MIN_RMS=0.0008`, `QUALITY_VAD_NOISE_MULTIPLIER=1.8`):** Frame-level (20 ms) energy VAD prevents long silent clips with a brief noise spike from passing.
+- **Amplitude / Silence (`QUALITY_SILENCE_RMS=1e-4`, `QUALITY_SILENCE_PEAK=5e-4`, `QUALITY_LOW_VOLUME_RMS=0.005`):** Rejects digital silence/muted mics (~ -80 dBFS) as `insufficient` and flags quiet/distant recordings (< -46 dBFS) as `degraded`.
+- **Clipping (`QUALITY_CLIPPING_AMPLITUDE=0.99`, `QUALITY_DEGRADED_CLIPPING_RATIO=0.01`, `QUALITY_MAX_CLIPPING_RATIO=0.15`):** Over 1% clipped samples degrades harmonic/formant cues; over 15% renders the signal `insufficient`.
+- **Background Noise & Speech Band (`QUALITY_MIN_SNR_DB=8.0`, `QUALITY_INSUFFICIENT_SNR_DB=2.5`, `QUALITY_DEGRADED_FLATNESS=0.45`, `QUALITY_INSUFFICIENT_FLATNESS=0.50`, `QUALITY_MIN_SPEECH_BAND_RATIO=0.35`, `QUALITY_INSUFFICIENT_SPEECH_BAND_RATIO=0.15`):** Separates voiced speech (80–4000 Hz, low spectral flatness) from low-SNR environments, broadband white noise, and out-of-band hum.
+
 ## A note
 
 **Use the provided key** (see `SETUP.md`) for your AI usage.

@@ -27,6 +27,7 @@ from app.audio import (
 import app.audio as audio_module
 import app.main as main_module
 from app.main import app
+from app.quality import QualityThresholds, assess_quality_report
 
 client = TestClient(app)
 
@@ -245,26 +246,120 @@ def test_audio_module_reusable_pipeline_and_errors():
 def test_assess_quality_tiers():
     sr = TARGET_SR
     t_long = np.arange(int(2.0 * sr), dtype=np.float32) / sr
-    good_tone = 0.3 * np.sin(2.0 * np.pi * 220.0 * t_long).astype(np.float32)
-    assert assess_quality(good_tone, sr) == "good"
+
+    # Clean speech-like harmonic signal with brief pause -> good
+    clean_speech = (
+        0.25 * np.sin(2.0 * np.pi * 150.0 * t_long)
+        + 0.15 * np.sin(2.0 * np.pi * 300.0 * t_long)
+        + 0.10 * np.sin(2.0 * np.pi * 600.0 * t_long)
+    ).astype(np.float32)
+    clean_speech[sr // 2 : int(0.75 * sr)] = 0.0  # natural 250ms pause
+    clean_report = assess_quality_report(clean_speech, sr)
+    assert clean_report.quality == "good"
+    assert clean_report.active_speech_sec >= 1.5
+    assert clean_report.reasons == ()
 
     # Short (0.8s) -> degraded
-    assert assess_quality(good_tone[: int(0.8 * sr)], sr) == "degraded"
+    short_report = assess_quality_report(clean_speech[: int(0.8 * sr)], sr)
+    assert short_report.quality == "degraded"
+    assert "short_duration" in short_report.reasons
 
     # Too short (0.2s) -> insufficient
-    assert assess_quality(good_tone[: int(0.2 * sr)], sr) == "insufficient"
+    assert assess_quality(clean_speech[: int(0.2 * sr)], sr) == "insufficient"
 
-    # Silence -> insufficient
+    # Silence and near-silence -> insufficient
     assert assess_quality(np.zeros(2 * sr, dtype=np.float32), sr) == "insufficient"
+    near_silence = (5e-5 * np.sin(2.0 * np.pi * 220.0 * t_long)).astype(np.float32)
+    assert assess_quality(near_silence, sr) == "insufficient"
 
-    # Heavy clipping -> insufficient
+    # Very low-volume (quiet) speech -> degraded
+    quiet_speech = clean_speech * 0.01  # rms ~ 0.002
+    quiet_report = assess_quality_report(quiet_speech, sr)
+    assert quiet_report.quality == "degraded"
+    assert "low_volume" in quiet_report.reasons
+
+    # Moderate clipping (~3% of samples) -> degraded
+    mod_clipped = clean_speech.copy()
+    mod_clipped[: int(0.03 * mod_clipped.size)] = 1.0
+    mod_clip_report = assess_quality_report(mod_clipped, sr)
+    assert mod_clip_report.quality == "degraded"
+    assert "moderate_clipping" in mod_clip_report.reasons
+
+    # Severe clipping (>15% of samples) -> insufficient
     clipped = np.ones(2 * sr, dtype=np.float32)
     assert assess_quality(clipped, sr) == "insufficient"
 
-    # Pure wideband white noise -> degraded
+    # Speech with significant background noise (low SNR) -> degraded
     rng = np.random.default_rng(42)
+    noisy_speech = (clean_speech + 0.12 * rng.standard_normal(2 * sr)).astype(np.float32)
+    noisy_report = assess_quality_report(noisy_speech, sr)
+    assert noisy_report.quality == "degraded"
+    assert "background_noise" in noisy_report.reasons
+
+    # Pure wideband white noise (no speech structure) -> insufficient
     white_noise = (0.2 * rng.standard_normal(2 * sr)).astype(np.float32)
-    assert assess_quality(white_noise, sr) == "degraded"
+    white_report = assess_quality_report(white_noise, sr)
+    assert white_report.quality == "insufficient"
+    assert "extremely_noisy_broadband" in white_report.reasons
+
+    # Mostly silence with only a 0.2s burst -> insufficient speech activity
+    sparse = np.zeros(2 * sr, dtype=np.float32)
+    sparse[: int(0.2 * sr)] = clean_speech[: int(0.2 * sr)]
+    sparse_report = assess_quality_report(sparse, sr)
+    assert sparse_report.quality == "insufficient"
+    assert "insufficient_speech_activity" in sparse_report.reasons
+
+    # Sub-bass 30 Hz hum outside speech band -> insufficient
+    hum = (0.3 * np.sin(2.0 * np.pi * 30.0 * t_long)).astype(np.float32)
+    hum_report = assess_quality_report(hum, sr)
+    assert hum_report.quality == "insufficient"
+    assert "out_of_speech_band" in hum_report.reasons
+
+
+def test_quality_thresholds_are_configurable(monkeypatch):
+    sr = TARGET_SR
+    t = np.arange(int(2.0 * sr), dtype=np.float32) / sr
+    tone = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    assert assess_quality(tone, sr) == "good"
+
+    strict = QualityThresholds(good_duration_sec=3.0)
+    assert assess_quality(tone, sr, thresholds=strict) == "degraded"
+
+    monkeypatch.setenv("QUALITY_GOOD_DURATION_SEC", "2.5")
+    env_cfg = QualityThresholds.from_env()
+    assert env_cfg.good_duration_sec == 2.5
+    assert assess_quality(tone, sr, thresholds=env_cfg) == "degraded"
+
+
+def test_insufficient_audio_does_not_call_predictor(monkeypatch):
+    predict_calls = 0
+
+    def _spy_predict(*args, **kwargs):
+        nonlocal predict_calls
+        predict_calls += 1
+        return main_module.predictor.predict.__wrapped__(*args, **kwargs)  # pragma: no cover
+
+    monkeypatch.setattr(main_module.predictor, "predict", _spy_predict)
+
+    # Silence WAV
+    silent_wav = _make_wav_bytes(duration_sec=2.0, amplitude=0.0)
+    res_silent = client.post("/analyze", files={"audio": ("silent.wav", silent_wav, "audio/wav")})
+    assert res_silent.status_code == 200
+    assert res_silent.json()["audio_quality"] == "insufficient"
+
+    # Too-short WAV
+    short_wav = _make_wav_bytes(duration_sec=0.2)
+    res_short = client.post("/analyze", files={"audio": ("short.wav", short_wav, "audio/wav")})
+    assert res_short.status_code == 200
+    assert res_short.json()["audio_quality"] == "insufficient"
+
+    # Corrupted WAV
+    res_corrupt = client.post("/analyze", files={"audio": ("bad.wav", silent_wav[:100], "audio/wav")})
+    assert res_corrupt.status_code == 200
+    assert res_corrupt.json()["audio_quality"] == "insufficient"
+
+    assert predict_calls == 0
 
 
 @pytest.mark.parametrize("orig_sr", [8000, 11025, 16000, 22050, 44100, 48000, 96000])

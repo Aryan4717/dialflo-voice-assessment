@@ -17,20 +17,13 @@ import tempfile
 import numpy as np
 from scipy import signal
 
+from app.quality import QualityReport, QualityThresholds, assess_quality, assess_quality_report
+
 logger = logging.getLogger(__name__)
 
 TARGET_SR = 16000
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(25 * 1024 * 1024)))  # 25 MB default
 FFMPEG_TIMEOUT_SECONDS = float(os.getenv("FFMPEG_TIMEOUT_SECONDS", "15.0"))
-
-_MIN_AUDIO_DURATION_SEC = 0.5
-_GOOD_AUDIO_DURATION_SEC = 1.5
-_SILENCE_RMS_THRESHOLD = 1e-4
-_QUIET_RMS_THRESHOLD = 0.005
-_CLIPPING_AMPLITUDE = 0.99
-_MAX_CLIPPING_RATIO = 0.15
-_DEGRADED_CLIPPING_RATIO = 0.01
-_MIN_SNR_DB = 8.0
 
 _NON_AUDIO_MAGIC_PREFIXES: tuple[bytes, ...] = (
     b"\x89PNG\x0d\x0a\x1a\x0a",  # PNG image
@@ -83,6 +76,7 @@ class AudioData:
     channels: int = 1
     rms: float = 0.0
     peak: float = 0.0
+    quality_report: QualityReport | None = None
 
 
 def _has_known_non_audio_magic(raw: bytes) -> bool:
@@ -323,75 +317,12 @@ def load_audio(
         raise CorruptedAudioError(str(exc)) from exc
 
 
-def _spectral_flatness(wave: np.ndarray) -> float:
-    """Compute Wiener entropy (geometric/arithmetic mean of power spectrum) in [0, 1]."""
-    n = min(wave.size, 32768)
-    if n < 16:
-        return 1.0
-    segment = wave[:n].astype(np.float64)
-    window = np.hanning(n)
-    spectrum = np.abs(np.fft.rfft(segment * window)) ** 2
-    if spectrum.size == 0 or float(np.mean(spectrum)) <= 1e-18:
-        return 1.0
-    psd = np.maximum(spectrum, 1e-18)
-    geom_mean = float(np.exp(np.mean(np.log(psd))))
-    arith_mean = float(np.mean(psd))
-    return float(min(1.0, geom_mean / arith_mean))
-
-
-def _is_noisy_signal(wave: np.ndarray, sr: int) -> bool:
-    frame_len = max(1, int(0.02 * sr))  # 20 ms frames
-    n_frames = wave.size // frame_len
-    if n_frames >= 5:
-        frames = wave[: n_frames * frame_len].reshape(n_frames, frame_len)
-        frame_rms = np.sqrt(np.mean(np.square(frames), axis=1) + 1e-12)
-        noise_floor = float(np.percentile(frame_rms, 10))
-        speech_level = float(np.percentile(frame_rms, 90))
-        # When silent/quiet gaps exist, require >= MIN_SNR_DB above noise floor;
-        # when signal is continuous (no quiet gaps), fall through to spectral flatness.
-        has_quiet_gaps = noise_floor < 0.5 * speech_level
-        if has_quiet_gaps and speech_level > _SILENCE_RMS_THRESHOLD:
-            snr_db = float(20.0 * np.log10((speech_level + 1e-9) / (noise_floor + 1e-9)))
-            if snr_db < _MIN_SNR_DB:
-                return True
-
-    return _spectral_flatness(wave) > 0.45
-
-
-def assess_quality(wave: np.ndarray, sr: int) -> str:
-    """Assess signal usability and return 'good' | 'degraded' | 'insufficient'."""
-    if wave.size == 0 or sr <= 0 or not np.isfinite(wave).all():
-        return "insufficient"
-
-    duration_sec = float(wave.size) / float(sr)
-    if duration_sec < _MIN_AUDIO_DURATION_SEC:
-        return "insufficient"
-
-    rms = float(np.sqrt(np.mean(np.square(wave, dtype=np.float64))))
-    peak = float(np.max(np.abs(wave)))
-    if rms < _SILENCE_RMS_THRESHOLD or peak < 5e-4:
-        return "insufficient"
-
-    clipping_ratio = float(np.mean(np.abs(wave) >= _CLIPPING_AMPLITUDE))
-    if clipping_ratio > _MAX_CLIPPING_RATIO:
-        return "insufficient"
-
-    if (
-        duration_sec < _GOOD_AUDIO_DURATION_SEC
-        or rms < _QUIET_RMS_THRESHOLD
-        or clipping_ratio > _DEGRADED_CLIPPING_RATIO
-        or _is_noisy_signal(wave, sr)
-    ):
-        return "degraded"
-
-    return "good"
-
-
 def preprocess_waveform(
     wave: np.ndarray,
     orig_sr: int,
     target_sr: int = TARGET_SR,
     channel_axis: int | None = None,
+    thresholds: QualityThresholds | None = None,
 ) -> AudioData:
     """Standardize an in-memory waveform and compute quality + metadata.
 
@@ -403,19 +334,17 @@ def preprocess_waveform(
         target_sr=target_sr,
         channel_axis=channel_axis,
     )
-    quality = assess_quality(standardized, sr)
-    duration_sec = float(standardized.size) / float(sr)
-    rms = float(np.sqrt(np.mean(np.square(standardized, dtype=np.float64))))
-    peak = float(np.max(np.abs(standardized)))
+    report = assess_quality_report(standardized, sr, thresholds=thresholds)
     return AudioData(
         waveform=standardized,
         sample_rate=sr,
-        duration_sec=duration_sec,
-        quality=quality,
+        duration_sec=report.duration_sec,
+        quality=report.quality,
         num_samples=int(standardized.size),
         channels=1,
-        rms=rms,
-        peak=peak,
+        rms=report.rms,
+        peak=report.peak,
+        quality_report=report,
     )
 
 
@@ -423,20 +352,19 @@ def ingest_audio(
     raw: bytes,
     target_sr: int = TARGET_SR,
     max_bytes: int = MAX_AUDIO_BYTES,
+    thresholds: QualityThresholds | None = None,
 ) -> AudioData:
     """Reusable pipeline: decode, standardize to 16 kHz mono float32, and assess quality."""
     waveform, sr = load_audio(raw, target_sr=target_sr, max_bytes=max_bytes)
-    quality = assess_quality(waveform, sr)
-    duration_sec = float(waveform.size) / float(sr)
-    rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
-    peak = float(np.max(np.abs(waveform)))
+    report = assess_quality_report(waveform, sr, thresholds=thresholds)
     return AudioData(
         waveform=waveform,
         sample_rate=sr,
-        duration_sec=duration_sec,
-        quality=quality,
+        duration_sec=report.duration_sec,
+        quality=report.quality,
         num_samples=int(waveform.size),
         channels=1,
-        rms=rms,
-        peak=peak,
+        rms=report.rms,
+        peak=report.peak,
+        quality_report=report,
     )
