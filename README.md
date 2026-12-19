@@ -153,9 +153,22 @@ Once running:
 - Health check: `http://localhost:8000/healthz`
 - Interactive OpenAPI docs: `http://localhost:8000/docs`
 
-### Frontend Startup
+### Frontend Startup (`frontend/`)
 
-**Not applicable yet** — no frontend UI has been implemented yet. Once implemented, a minimal web page will allow recording microphone audio or uploading an audio file and viewing the predicted attribute, confidence, `audio_quality`, and `processing_ms` via `POST /analyze`.
+```bash
+cd frontend
+cp .env.example .env   # sets VITE_API_BASE_URL=http://127.0.0.1:8000
+npm install
+npm run dev            # starts Vite dashboard on :5173
+```
+
+Frontend tests and production build:
+
+```bash
+cd frontend
+npm run test:run
+npm run build
+```
 
 ---
 
