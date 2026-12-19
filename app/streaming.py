@@ -2,8 +2,7 @@
 
 Each WebSocket client gets an isolated `StreamingSession` instance with bounded
 in-memory buffering (never written to disk or shared across connections).
-Preprocessing and ML inference are invoked synchronously inside `run_in_threadpool`
-by the endpoint so the asyncio event loop remains non-blocking.
+Audio decoding, normalization, and quality checks reuse `app/audio.py` directly.
 """
 from __future__ import annotations
 
@@ -23,6 +22,7 @@ from app.audio import (
     AudioValidationError,
     MAX_AUDIO_BYTES,
     TARGET_SR,
+    UnsupportedAudioError,
     ingest_audio,
     preprocess_waveform,
 )
@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 WS_MAX_CHUNK_BYTES = int(os.getenv("WS_MAX_CHUNK_BYTES", str(1024 * 1024)))  # 1 MiB per chunk
 WS_MAX_SESSION_BYTES = int(os.getenv("WS_MAX_SESSION_BYTES", str(MAX_AUDIO_BYTES)))  # 25 MiB default
+WS_MAX_BUFFER_BYTES = int(os.getenv("WS_MAX_BUFFER_BYTES", str(WS_MAX_SESSION_BYTES)))
+WS_MAX_PENDING_CHUNKS = int(os.getenv("WS_MAX_PENDING_CHUNKS", "16"))
 WS_WINDOW_SECONDS = float(os.getenv("WS_WINDOW_SECONDS", "6.0"))
 WS_MIN_ANALYZE_SECONDS = float(os.getenv("WS_MIN_ANALYZE_SECONDS", "0.5"))
 WS_INFER_STEP_SECONDS = float(os.getenv("WS_INFER_STEP_SECONDS", "1.0"))
@@ -120,7 +122,6 @@ def parse_ws_control_payload(payload: object) -> WsStartMessage | WsAudioChunkMe
 
 def decode_base64_chunk(encoded: str, max_chunk_bytes: int = WS_MAX_CHUNK_BYTES) -> bytes:
     """Decode base64 audio payload while enforcing chunk byte limits."""
-    # Fast upper-bound check before allocating decoded bytes
     max_b64_len = ((max_chunk_bytes + 2) // 3) * 4 + 16
     if len(encoded) > max_b64_len:
         raise StreamProtocolError(
@@ -150,6 +151,9 @@ def _looks_like_container_header(raw: bytes) -> bool:
     return False
 
 
+_PendingChunk = tuple[bytes, StreamAudioFormat | None, int | None, int | None]
+
+
 class StreamingSession:
     """Isolated per-connection in-memory audio buffer and inference coordinator."""
 
@@ -159,6 +163,7 @@ class StreamingSession:
         contact_id: str | None = None,
         max_chunk_bytes: int | None = None,
         max_session_bytes: int | None = None,
+        max_buffer_bytes: int | None = None,
         window_seconds: float | None = None,
         min_analyze_seconds: float | None = None,
         infer_step_seconds: float | None = None,
@@ -166,6 +171,8 @@ class StreamingSession:
         self.contact_id = contact_id or str(uuid.uuid4())
         self.max_chunk_bytes = WS_MAX_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
         self.max_session_bytes = WS_MAX_SESSION_BYTES if max_session_bytes is None else max_session_bytes
+        default_buf = min(self.max_session_bytes, WS_MAX_BUFFER_BYTES)
+        self.max_buffer_bytes = default_buf if max_buffer_bytes is None else max_buffer_bytes
         self.window_seconds = WS_WINDOW_SECONDS if window_seconds is None else window_seconds
         self.min_analyze_seconds = (
             WS_MIN_ANALYZE_SECONDS if min_analyze_seconds is None else min_analyze_seconds
@@ -181,6 +188,10 @@ class StreamingSession:
         self.total_bytes_received: int = 0
         self._pcm_buffer = np.empty((0,), dtype=np.float32)
         self._encoded_chunks: list[bytes] = []
+        self._encoded_bytes: int = 0
+        self._pending_seq_chunks: dict[int, _PendingChunk] = {}
+        self._pending_bytes: int = 0
+        self._next_seq: int | None = None
         self._total_pcm_seconds: float = 0.0
         self._last_inferred_seconds: float = 0.0
 
@@ -196,6 +207,10 @@ class StreamingSession:
     def reset_buffers(self) -> None:
         self._pcm_buffer = np.empty((0,), dtype=np.float32)
         self._encoded_chunks.clear()
+        self._encoded_bytes = 0
+        self._pending_seq_chunks.clear()
+        self._pending_bytes = 0
+        self._next_seq = None
         self.chunks_received = 0
         self.total_bytes_received = 0
         self._total_pcm_seconds = 0.0
@@ -206,9 +221,14 @@ class StreamingSession:
         self.reset_buffers()
 
     @property
+    def buffered_bytes(self) -> int:
+        if self.audio_format == "encoded":
+            return self._encoded_bytes + self._pending_bytes
+        return int(self._pcm_buffer.nbytes) + self._pending_bytes
+
+    @property
     def buffered_duration_sec(self) -> float:
         if self.audio_format == "encoded":
-            # Exact duration is determined during FFmpeg decode
             return 0.0
         return float(self._pcm_buffer.size) / float(self.sample_rate)
 
@@ -216,11 +236,12 @@ class StreamingSession:
         self,
         raw: bytes,
         *,
+        seq: int | None = None,
         chunk_format: StreamAudioFormat | None = None,
         sample_rate: int | None = None,
         channels: int | None = None,
     ) -> None:
-        """Validate and buffer an incoming audio chunk in memory."""
+        """Validate, sequence-order, and buffer an incoming audio chunk in memory."""
         if not raw:
             raise StreamProtocolError("empty_chunk", "Audio chunk must not be empty")
         if len(raw) > self.max_chunk_bytes:
@@ -228,16 +249,70 @@ class StreamingSession:
                 "chunk_too_large",
                 f"Audio chunk exceeds maximum size of {self.max_chunk_bytes} bytes",
             )
-        if self.total_bytes_received + len(raw) > self.max_session_bytes:
+        if self.total_bytes_received + self._pending_bytes + len(raw) > self.max_session_bytes:
             raise StreamProtocolError(
                 "session_limit_exceeded",
                 f"Total buffered audio exceeds session limit of {self.max_session_bytes} bytes",
             )
+        if self._encoded_bytes + self._pending_bytes + len(raw) > self.max_buffer_bytes and (
+            chunk_format == "encoded" or self.audio_format == "encoded" or self._looks_encoded_next(raw)
+        ):
+            raise StreamProtocolError(
+                "buffer_limit_exceeded",
+                f"Buffered audio exceeds buffer limit of {self.max_buffer_bytes} bytes",
+            )
 
+        if seq is not None:
+            if self._next_seq is None:
+                self._next_seq = 0
+            if seq < self._next_seq or seq in self._pending_seq_chunks:
+                raise StreamProtocolError(
+                    "duplicate_or_stale_chunk",
+                    f"Duplicate or out-of-order chunk sequence {seq} (expected >= {self._next_seq})",
+                )
+
+            if seq > self._next_seq:
+                if len(self._pending_seq_chunks) >= WS_MAX_PENDING_CHUNKS:
+                    raise StreamProtocolError(
+                        "reorder_buffer_full",
+                        "Too many out-of-order chunks pending",
+                    )
+                if self.buffered_bytes + len(raw) > self.max_buffer_bytes:
+                    raise StreamProtocolError(
+                        "buffer_limit_exceeded",
+                        f"Buffered audio exceeds buffer limit of {self.max_buffer_bytes} bytes",
+                    )
+                self._pending_seq_chunks[seq] = (raw, chunk_format, sample_rate, channels)
+                self._pending_bytes += len(raw)
+                return
+
+            # In-order chunk: commit it, then drain any contiguous pending chunks
+            self._commit_chunk(raw, chunk_format=chunk_format, sample_rate=sample_rate, channels=channels)
+            self._next_seq = seq + 1
+            while self._next_seq in self._pending_seq_chunks:
+                p_raw, p_fmt, p_sr, p_ch = self._pending_seq_chunks.pop(self._next_seq)
+                self._pending_bytes -= len(p_raw)
+                self._commit_chunk(p_raw, chunk_format=p_fmt, sample_rate=p_sr, channels=p_ch)
+                self._next_seq += 1
+            return
+
+        self._commit_chunk(raw, chunk_format=chunk_format, sample_rate=sample_rate, channels=channels)
+
+    def _looks_encoded_next(self, raw: bytes) -> bool:
+        return not self._format_locked and self.chunks_received == 0 and _looks_like_container_header(raw)
+
+    def _commit_chunk(
+        self,
+        raw: bytes,
+        *,
+        chunk_format: StreamAudioFormat | None = None,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+    ) -> None:
         if chunk_format is not None:
             self.audio_format = chunk_format
             self._format_locked = True
-        elif not self._format_locked and self.chunks_received == 0 and _looks_like_container_header(raw):
+        elif self._looks_encoded_next(raw):
             self.audio_format = "encoded"
             self._format_locked = True
 
@@ -247,11 +322,17 @@ class StreamingSession:
             self.channels = channels
 
         if self.audio_format == "encoded":
+            if self._encoded_bytes + len(raw) > self.max_buffer_bytes:
+                raise StreamProtocolError(
+                    "buffer_limit_exceeded",
+                    f"Buffered audio exceeds buffer limit of {self.max_buffer_bytes} bytes",
+                )
             self._encoded_chunks.append(raw)
+            self._encoded_bytes += len(raw)
         else:
             samples = self._decode_pcm_chunk(raw)
+            max_samples = max(1, min(int(self.window_seconds * self.sample_rate), self.max_buffer_bytes // 4))
             combined = np.concatenate([self._pcm_buffer, samples])
-            max_samples = max(1, int(self.window_seconds * self.sample_rate))
             if combined.size > max_samples:
                 combined = combined[-max_samples:]
             self._pcm_buffer = np.ascontiguousarray(combined, dtype=np.float32)
@@ -259,6 +340,16 @@ class StreamingSession:
 
         self.chunks_received += 1
         self.total_bytes_received += len(raw)
+
+    def flush_pending(self) -> None:
+        """Flush any remaining out-of-order chunks in ascending sequence order on stream end."""
+        if not self._pending_seq_chunks:
+            return
+        for seq_num in sorted(self._pending_seq_chunks):
+            p_raw, p_fmt, p_sr, p_ch = self._pending_seq_chunks.pop(seq_num)
+            self._pending_bytes -= len(p_raw)
+            self._commit_chunk(p_raw, chunk_format=p_fmt, sample_rate=p_sr, channels=p_ch)
+            self._next_seq = seq_num + 1
 
     def _decode_pcm_chunk(self, raw: bytes) -> np.ndarray:
         if self.audio_format == "pcm_s16le":
@@ -288,8 +379,7 @@ class StreamingSession:
 
     def should_run_progressive_inference(self) -> bool:
         if self.audio_format == "encoded":
-            # Run progressive check once enough encoded bytes (~8 KB) accumulate per step
-            return self.total_bytes_received >= 8192 and (
+            return self._encoded_bytes >= 8192 and (
                 self.chunks_received == 1 or self.chunks_received % 2 == 0
             )
         if self.buffered_duration_sec < self.min_analyze_seconds:
@@ -297,27 +387,49 @@ class StreamingSession:
         return (self._total_pcm_seconds - self._last_inferred_seconds) >= self.infer_step_seconds
 
     def analyze_buffered(self, predictor: Predictor, *, final: bool = False) -> dict:
-        """Run preprocessing + attribute inference synchronously (intended for threadpool)."""
+        """Run shared preprocessing + attribute inference synchronously (for threadpool)."""
         t0 = time.perf_counter()
-        audio_data: AudioData
+        if final:
+            self.flush_pending()
 
+        audio_data: AudioData
         if self.audio_format == "encoded":
             combined_bytes = b"".join(self._encoded_chunks)
             if not combined_bytes:
-                return self._insufficient_event(event="final" if final else "partial", processing_ms=0, duration_sec=0.0)
+                return self._insufficient_event(
+                    event="final" if final else "partial",
+                    processing_ms=0,
+                    duration_sec=0.0,
+                )
             try:
                 audio_data = ingest_audio(combined_bytes, max_bytes=self.max_session_bytes)
-            except AudioValidationError as exc:
+            except UnsupportedAudioError as exc:
+                raise StreamProtocolError("unsupported_audio", str(exc)) from exc
+            except AudioValidationError:
+                processing_ms = int((time.perf_counter() - t0) * 1000)
                 if final:
                     return self._insufficient_event(
                         event="final",
-                        processing_ms=int((time.perf_counter() - t0) * 1000),
+                        processing_ms=processing_ms,
                         duration_sec=0.0,
                     )
-                raise StreamProtocolError("decode_error", str(exc)) from exc
+                # Incomplete encoded container mid-stream -> wait for remaining chunks
+                return {
+                    "event": "status",
+                    "status": "buffering",
+                    "contact_id": self.contact_id,
+                    "chunks_received": self.chunks_received,
+                    "buffered_bytes": self.buffered_bytes,
+                    "buffered_duration_sec": 0.0,
+                    "incomplete_segment": True,
+                }
         else:
             if self._pcm_buffer.size == 0:
-                return self._insufficient_event(event="final" if final else "partial", processing_ms=0, duration_sec=0.0)
+                return self._insufficient_event(
+                    event="final" if final else "partial",
+                    processing_ms=0,
+                    duration_sec=0.0,
+                )
             audio_data = preprocess_waveform(self._pcm_buffer, orig_sr=self.sample_rate, target_sr=TARGET_SR)
             self._last_inferred_seconds = self._total_pcm_seconds
 

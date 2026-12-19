@@ -232,3 +232,102 @@ def test_ws_clients_are_isolated_and_non_blocking(monkeypatch):
     http_res = client.post("/analyze", files={"audio": ("clip.wav", _make_wav_bytes(), "audio/wav")})
     assert http_res.status_code == 200
     assert http_res.json()["language"] == {"prediction": "es", "confidence": 0.88}
+
+
+def test_ws_sequence_ordering_reorders_out_of_order_and_rejects_duplicates():
+    client = TestClient(app)
+    c0 = base64.b64encode(_make_pcm16_chunk(0.6, freq=220.0)).decode("ascii")
+    c1 = base64.b64encode(_make_pcm16_chunk(0.6, freq=440.0)).decode("ascii")
+
+    with client.websocket_connect("/ws/analyze") as ws:
+        ws.receive_json()  # connected
+
+        # Send seq=1 before seq=0 -> staged in reorder buffer
+        ws.send_json({"type": "audio_chunk", "data": c1, "seq": 1, "format": "pcm_s16le"})
+        evt1 = ws.receive_json()
+        assert evt1["event"] == "status"
+        assert evt1["status"] == "buffering"
+
+        # Sending duplicate seq=1 is rejected
+        ws.send_json({"type": "audio_chunk", "data": c1, "seq": 1, "format": "pcm_s16le"})
+        dup_err = ws.receive_json()
+        assert dup_err["event"] == "error"
+        assert dup_err["code"] == "duplicate_or_stale_chunk"
+
+        # Now send seq=0 -> flushes 0 then 1 in exact order (1.2s total -> partial inference)
+        ws.send_json({"type": "audio_chunk", "data": c0, "seq": 0, "format": "pcm_s16le"})
+        evt0 = ws.receive_json()
+        assert evt0["event"] == "partial"
+        assert evt0["chunks_received"] == 2
+        assert abs(evt0["buffered_duration_sec"] - 1.2) < 0.05
+
+
+def test_ws_incomplete_encoded_segments_and_remaining_audio_on_end():
+    client = TestClient(app)
+    wav_bytes = _make_wav_bytes(duration_sec=2.0)
+    # Split WAV mid-stream: first half (>8KB so progressive check triggers) is incomplete/truncated
+    split_at = len(wav_bytes) // 2
+    part1, part2 = wav_bytes[:split_at], wav_bytes[split_at:]
+
+    with client.websocket_connect("/ws/analyze") as ws:
+        ws.receive_json()  # connected
+
+        # Mid-stream incomplete WAV -> graceful buffering status (not fatal crash)
+        ws.send_bytes(part1)
+        mid_evt = ws.receive_json()
+        assert mid_evt["event"] == "status"
+        assert mid_evt["status"] == "buffering"
+
+        # Send remaining audio and end -> final processes complete WAV
+        ws.send_bytes(part2)
+        second_evt = ws.receive_json()
+        assert second_evt["event"] in {"status", "partial"}
+
+        ws.send_json({"type": "end"})
+        final = ws.receive_json()
+        assert final["event"] == "final"
+        assert final["audio_quality"] == "good"
+        assert final["language"] == {"prediction": "en", "confidence": 0.91}
+
+    # Too-short PCM segment (<0.5s) at end -> processed cleanly as insufficient
+    with client.websocket_connect("/ws/analyze") as ws:
+        ws.receive_json()
+        ws.send_bytes(_make_pcm16_chunk(0.25))
+        assert ws.receive_json()["status"] == "buffering"
+        ws.send_json({"type": "end"})
+        final_short = ws.receive_json()
+        assert final_short["event"] == "final"
+        assert final_short["audio_quality"] == "insufficient"
+        assert final_short["language"] == {"prediction": "unknown", "confidence": 0.0}
+
+
+def test_ws_buffer_bounds_and_disconnect_cleanup(monkeypatch):
+    # Verify sliding window caps PCM memory even when streaming more than window_seconds
+    session = streaming_module.StreamingSession(window_seconds=2.0, max_buffer_bytes=128000)
+    for _ in range(6):
+        session.append_chunk(_make_pcm16_chunk(1.0))  # 6s total streamed
+    assert abs(session.buffered_duration_sec - 2.0) < 0.01
+    assert session.buffered_bytes <= 2.0 * TARGET_SR * 4
+
+    # Verify configurable max_buffer_bytes rejects exceeding encoded buffer
+    enc_session = streaming_module.StreamingSession(max_chunk_bytes=5000, max_buffer_bytes=6000)
+    enc_session.append_chunk(b"RIFF" + b"\x00" * 3996, chunk_format="encoded")
+    with pytest.raises(streaming_module.StreamProtocolError) as exc_info:
+        enc_session.append_chunk(b"\x00" * 3000)
+    assert exc_info.value.code == "buffer_limit_exceeded"
+
+    # Verify disconnect cleans up session buffer
+    cleared_sessions: list[int] = []
+    orig_clear = streaming_module.StreamingSession.clear
+
+    def _spy_clear(self):
+        orig_clear(self)
+        cleared_sessions.append(self.buffered_bytes)
+
+    monkeypatch.setattr(streaming_module.StreamingSession, "clear", _spy_clear)
+    client = TestClient(app)
+    with client.websocket_connect("/ws/analyze") as ws:
+        ws.receive_json()
+        ws.send_bytes(_make_pcm16_chunk(0.3))
+        ws.receive_json()
+    assert cleared_sessions == [0]

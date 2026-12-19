@@ -439,6 +439,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                         raw = decode_base64_chunk(parsed.data, max_chunk_bytes=session.max_chunk_bytes)
                         session.append_chunk(
                             raw,
+                            seq=parsed.seq,
                             chunk_format=parsed.format,
                             sample_rate=parsed.sample_rate,
                             channels=parsed.channels,
@@ -456,7 +457,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                                     "status": "buffering",
                                     "contact_id": session.contact_id,
                                     "chunks_received": session.chunks_received,
-                                    "buffered_bytes": session.total_bytes_received,
+                                    "buffered_bytes": session.buffered_bytes,
                                     "buffered_duration_sec": round(session.buffered_duration_sec, 3),
                                 }
                             )
@@ -477,7 +478,7 @@ async def websocket_analyze(websocket: WebSocket) -> None:
                                 "status": "buffering",
                                 "contact_id": session.contact_id,
                                 "chunks_received": session.chunks_received,
-                                "buffered_bytes": session.total_bytes_received,
+                                "buffered_bytes": session.buffered_bytes,
                                 "buffered_duration_sec": round(session.buffered_duration_sec, 3),
                             }
                         )

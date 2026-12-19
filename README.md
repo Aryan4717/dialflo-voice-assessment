@@ -253,7 +253,7 @@ curl http://localhost:8000/healthz
 
 Clients can stream audio chunks continuously over `WS /ws/analyze` without breaking `POST /analyze`. Each connection maintains an isolated in-memory `StreamingSession` (`app/streaming.py`) and offloads preprocessing and inference to FastAPI's threadpool.
 
-**Limits (configurable via env vars):** `WS_MAX_CHUNK_BYTES=1048576` (1 MiB per chunk), `WS_MAX_SESSION_BYTES=26214400` (25 MiB total), `WS_WINDOW_SECONDS=6.0`, `WS_MIN_ANALYZE_SECONDS=0.5`, `WS_INFER_STEP_SECONDS=1.0`.
+**Limits (configurable via env vars):** `WS_MAX_CHUNK_BYTES=1048576` (1 MiB per chunk), `WS_MAX_SESSION_BYTES=26214400` (25 MiB total), `WS_MAX_BUFFER_BYTES=26214400` (buffer cap), `WS_WINDOW_SECONDS=6.0`, `WS_MIN_ANALYZE_SECONDS=0.5`, `WS_INFER_STEP_SECONDS=1.0`.
 
 #### Client -> Server Messages
 1. **Optional configuration (`start`):**
@@ -262,9 +262,9 @@ Clients can stream audio chunks continuously over `WS /ws/analyze` without break
    ```
 2. **Audio chunks (either binary frame OR JSON `audio_chunk`):**
    - **Binary WebSocket frame:** raw `pcm_s16le`, `pcm_f32le`, or container-encoded (`WAV`/`WebM`/`OGG`) bytes (`<= WS_MAX_CHUNK_BYTES`).
-   - **JSON text frame:**
+   - **JSON text frame (`seq` is 0-based for ordering):**
      ```json
-     { "type": "audio_chunk", "data": "<base64-audio-bytes>", "seq": 1, "format": "pcm_s16le", "sample_rate": 16000, "channels": 1 }
+     { "type": "audio_chunk", "data": "<base64-audio-bytes>", "seq": 0, "format": "pcm_s16le", "sample_rate": 16000, "channels": 1 }
      ```
 3. **Control (`end` / `reset`):**
    - `{ "type": "end" }` — runs final inference on buffered audio and returns a `"final"` event.
