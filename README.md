@@ -19,7 +19,7 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 | Secondary feature (bonus): Gender classification | **Planned (Not Implemented)** | Will extend `Predictor.predict` once primary language ID is complete |
 | Minimal frontend UI (record / upload) | **Implemented** | React + Vite dashboard in `frontend/` (drag-and-drop upload + microphone `MediaRecorder`) |
 | WebSocket streaming endpoint (`WS /ws/analyze`) | **Implemented** | `app/streaming.py` + `@app.websocket("/ws/analyze")` for progressive chunked inference |
-| Evaluation harness & dataset script | **Planned (Not Implemented)** | Bonus script for accuracy and confidence calibration |
+| Evaluation harness & report generator | **Implemented** | `evaluation/scripts/run_evaluation.py` (separate Common Voice & VoxCeleb metrics + ECE/Brier calibration; requires local dataset download) |
 
 ---
 
@@ -280,12 +280,13 @@ Clients can stream audio chunks continuously over `WS /ws/analyze` without break
 - **`partial` / `final`:** Same attribute contract as `AnalyzeResponse` (`contact_id`, `gender`, `age_bracket`, `language`, `processing_ms`, `audio_quality`) plus `event` (`"partial"` or `"final"`), `is_final` (`false` for intermediate, `true` for end-of-stream), `chunks_received`, and `buffered_duration_sec`. Buffers are cleared automatically after `"final"` completes or on disconnect.
 - **`error`:** `{ "event": "error", "code": "invalid_json|invalid_message|unsupported_message_type|empty_chunk|chunk_too_large|session_limit_exceeded|buffer_limit_exceeded|duplicate_or_stale_chunk|invalid_pcm_chunk|decode_error|inference_error|processing_timeout", "message": "...", "contact_id": "..." }`
 
-### Evaluation Harness & Dataset Requirements (**Planned — Bonus**)
-- **Planned Design:** An offline evaluation script that runs the inference pipeline against labeled public speech datasets and reports classification accuracy, per-class metrics, latency distribution, and confidence calibration.
-- **Dataset Requirements:**
-  - **Language Identification:** [Mozilla Common Voice](https://commonvoice.mozilla.org/en/datasets) (speaker language metadata) or VoxLingua107 evaluation clips.
-  - **Gender Classification (secondary attribute):** Mozilla Common Voice (clips with `gender` metadata) or VoxCeleb.
-  - Audio files are not shipped in this repository; see `samples/README.md` for creating a local `samples/sample.wav` for manual smoke testing.
+### Evaluation Harness & Dataset Requirements (`evaluation/` — **Implemented**)
+- **Single-Command Runner:**
+  ```bash
+  .venv/bin/python evaluation/scripts/run_evaluation.py
+  ```
+- **What it measures:** Evaluates language identification (`SpeechBrain VoxLingua107`) and perceived vocal gender (`JaesungHuh/voice-gender-classifier`) independently on locally extracted public datasets—reporting accuracy, macro/weighted precision/recall/F1, per-class breakdown, confusion matrix, unknown rate, coverage, selective accuracy, ECE, Brier scores ([scikit-learn calibration](https://scikit-learn.org/stable/modules/calibration.html)), latency percentiles, and skipped counts without fabricating metrics or auto-downloading corpora.
+- **Reports & Privacy:** Writes separate JSON reports and a side-by-side summary into `evaluation/reports/` (gitignored). See `evaluation/metadata/README.md` for Mozilla Common Voice (CC0 1.0) and VoxCeleb (non-commercial research-only) download and extraction instructions.
 
 ---
 
