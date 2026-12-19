@@ -2,7 +2,7 @@
 
 A FastAPI service that infers caller attributes (such as spoken language and gender) directly from raw voice audio—without prior caller metadata—returning a structured prediction, confidence score, and audio quality flag for real-time voice AI workflows.
 
-> **Project Status:** Environment, dependencies, Docker configuration, and the FastAPI API skeleton are **implemented**. Audio decoding, audio quality scoring, ML inference, frontend UI, WebSocket streaming, and the evaluation harness are **planned / not yet implemented** (currently stubbed).
+> **Project Status:** Audio ingestion/quality assessment, SpeechBrain VoxLingua107 language identification, MIT-licensed ECAPA perceived vocal gender classification, WebSocket progressive streaming (`WS /ws/analyze`), React + Vite dashboard (`frontend/`), evaluation harness (`evaluation/`), and two-service Docker Compose deployment (`api` + `frontend`) are **implemented and verified**. `age_bracket` remains unimplemented (`"unknown"`, `0.0`).
 
 ---
 
@@ -10,35 +10,32 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| Python 3.12 & pinned dependency stack | **Implemented** | `requirements.txt` (FastAPI, Uvicorn, Pydantic, PyTorch 2.8, TorchAudio 2.8, SpeechBrain 1.1.2, pytest, HTTPX) |
-| FastAPI skeleton & `GET /healthz` | **Implemented** | `app/main.py`, `app/models.py` |
-| `POST /analyze` route & response schema | **Partially Implemented** | Request/response contract & timing are wired; calls stubbed `app/audio.py` and `app/inference.py` |
-| Docker & Docker Compose config | **Implemented** | `Dockerfile`, `docker-compose.yml`, `.env.example` (CPU-only PyTorch wheels, `ffmpeg`, `libsndfile1`, `model_cache` volume) |
-| Audio decoding & quality assessment (`app/audio.py`) | **Planned (Stub)** | `load_audio` currently raises `NotImplementedError`; `assess_quality` returns `"insufficient"` |
-| Primary feature: Language identification (`app/inference.py`) | **Planned (Stub)** | `Predictor.predict` currently returns `"unknown"` (`0.0` confidence) |
-| Secondary feature (bonus): Gender classification | **Planned (Not Implemented)** | Will extend `Predictor.predict` once primary language ID is complete |
-| Minimal frontend UI (record / upload) | **Implemented** | React + Vite dashboard in `frontend/` (drag-and-drop upload + microphone `MediaRecorder`) |
-| WebSocket streaming endpoint (`WS /ws/analyze`) | **Implemented** | `app/streaming.py` + `@app.websocket("/ws/analyze")` for progressive chunked inference |
-| Evaluation harness & report generator | **Implemented** | `evaluation/scripts/run_evaluation.py` (separate Common Voice & VoxCeleb metrics + ECE/Brier calibration; requires local dataset download) |
+| Python 3.12 & pinned dependency stack | **Implemented** | `requirements.txt` (FastAPI, Uvicorn, Pydantic, NumPy, SciPy, PyTorch 2.8, TorchAudio 2.8, SpeechBrain 1.1.2, Safetensors 0.8, pytest, HTTPX) |
+| Audio decoding & quality assessment (`app/audio.py`, `app/quality.py`) | **Implemented** | In-memory FFmpeg container decoding (`WAV`, `MP3`, `M4A`, `OGG`, `WebM/Opus`), SciPy polyphase resampling to 16 kHz mono, signal quality scoring |
+| Primary feature: Language identification (`app/language.py`) | **Implemented** | `speechbrain/lang-id-voxlingua107-ecapa` (Apache-2.0), canonical ISO-639 mapping, confidence/margin gating |
+| Secondary feature: Gender classification (`app/gender.py`) | **Implemented** | `JaesungHuh/voice-gender-classifier` (`ECAPA_gender`, MIT), perceived vocal gender categories (`male`/`female`/`unknown`) |
+| Age bracket classification | **Out of Scope / Unimplemented** | Always returns `{"prediction": "unknown", "confidence": 0.0}` |
+| FastAPI endpoints (`app/main.py`, `app/models.py`) | **Implemented** | `GET /healthz`, `GET /readyz`, `POST /analyze`, `WS /ws/analyze`, strict Pydantic v2 contracts |
+| Minimal frontend UI (`frontend/`) | **Implemented** | React 19 + TypeScript + Vite dashboard (drag-and-drop upload + microphone `MediaRecorder`) |
+| Docker & Docker Compose (`Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`) | **Implemented** | Two-service Compose stack (`api` non-root `10001:10001` + `frontend` Nginx proxy), `model_cache` volume, ephemeral `/tmp` |
+| Evaluation harness & report generator (`evaluation/`) | **Implemented** | `evaluation/scripts/run_evaluation.py` (Common Voice & VoxCeleb loaders + classification/calibration metrics; requires local dataset download) |
 
 ---
 
 ## Features
 
-### Primary Feature: Language Identification (**Planned**)
-- **Goal:** Identify the spoken language of a caller from short audio clips (targeting `< 500 ms` end-to-end latency on a 5-second audio chunk) and populate `language: { "prediction": "<code>", "confidence": <float> }` in `POST /analyze`.
-- **Planned Approach:** Pretrained [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`) operating on 16 kHz mono waveforms decoded by FFmpeg.
-- **Current State:** `Predictor` in `app/inference.py` is a stub returning `prediction="unknown"` and `confidence=0.0`.
+### Primary Feature: Language Identification (`app/language.py` — **Implemented**)
+- **Model & License:** [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`, **Apache-2.0**) running on CPU on 16 kHz mono waveforms decoded by FFmpeg.
+- **Confidence & Ambiguity Handling:** Converts log-softmax outputs via `exp(score)` into uncalibrated softmax scores across 107 classes, normalizes legacy tags (`iw -> he`, `jw -> jv`), and gates uncertain/ambiguous predictions (`LANGUAGE_MIN_CONFIDENCE=0.45`, `LANGUAGE_MIN_MARGIN=0.05`) to `"unknown"` (`0.0`).
 
-### Secondary Feature: Gender Classification (`app/gender.py` — **Component Implemented**)
+### Secondary Feature: Gender Classification (`app/gender.py` — **Implemented**)
 - **Model & License:** [`JaesungHuh/voice-gender-classifier`](https://huggingface.co/JaesungHuh/voice-gender-classifier) (`ECAPA_gender` derived from `TaoRuijie/ECAPA-TDNN`, **MIT License**), ~61.9 MB public `model.safetensors` loaded once via `huggingface_hub.PyTorchModelHubMixin` + `safetensors==0.8.0` on CPU (`~38–48 ms` per clip) without paid APIs or `transformers`.
-- **Input & Score Semantics:** Consumes the shared 16 kHz mono `float32` `AudioData` waveform (`[1, time]`) and outputs 2 raw unnormalized logits (`{0: "male", 1: "female"}`) converted via `softmax(logits, dim=-1)`. This value is an **uncalibrated softmax score**—not a calibrated probability or guarantee that the predicted category is correct.
-- **Thresholds & Abstention:** Abstains with `"unknown"` (`0.0`) when below `GENDER_MIN_CONFIDENCE` (`0.60` default on `good` audio), below `GENDER_DEGRADED_MIN_CONFIDENCE` (`0.75` default on `degraded` audio), on `insufficient` audio, or on invalid/non-finite outputs or unexpected category labels.
-- **Limitations & Dataset Bias:** Estimates **perceived vocal gender categories** from acoustic features trained on VoxCeleb2 (YouTube celebrity interviews skewed toward adult/English speech and binary labels). Vocal pitch and timbre vary across age, language, health, and microphone acoustics; predictions never represent a speaker's actual gender identity. (Wiring `GenderClassifier` into `POST /analyze` `Predictor` is handled separately.)
+- **Input & Score Semantics:** Reuses the shared 16 kHz mono `float32` `AudioData` waveform (`[1, time]`) without re-decoding or resampling and converts 2 raw logits (`{0: "male", 1: "female"}`) via `softmax(logits, dim=-1)`. This value is an **uncalibrated softmax score**—not a calibrated probability or guarantee that the predicted category is correct.
+- **Thresholds & Abstention:** Runs independently of language inference (`Predictor` isolates failures so one model failing never blocks the other), abstaining with `"unknown"` (`0.0`) below `GENDER_MIN_CONFIDENCE` (`0.60` on `good` audio), below `GENDER_DEGRADED_MIN_CONFIDENCE` (`0.75` on `degraded` audio), on `insufficient` audio, or on invalid/non-finite outputs.
+- **Limitations & Dataset Bias:** Estimates **perceived vocal gender categories** from acoustic features trained on VoxCeleb2 (YouTube celebrity interviews skewed toward adult/English speech and binary labels). Vocal pitch and timbre vary across age, language, health, and microphone acoustics; predictions never represent a speaker's actual gender identity.
 
-### Audio Ingestion & Quality Assessment (**Planned**)
-- **Goal:** Decode uploaded audio (`WAV`, `MP3`, `WebM/Opus`, etc.) into a 16 kHz mono `float32` waveform via FFmpeg, assess signal quality (`good | degraded | insufficient`) using duration, energy/RMS, SNR, and clipping heuristics, and fail gracefully on invalid uploads instead of returning HTTP 500.
-- **Current State:** `load_audio` and `assess_quality` in `app/audio.py` are stubs.
+### Audio Ingestion & Quality Assessment (`app/audio.py`, `app/quality.py` — **Implemented**)
+- Decodes uploaded audio (`WAV`, `MP3`, `M4A`, `OGG`, `WebM/Opus`, etc.) into a 16 kHz mono `float32` waveform via FFmpeg in-memory pipes (with ephemeral `0o600` temp-file fallback only when non-seekable container formats require it), scores signal quality (`good | degraded | insufficient`) using duration, speech activity, RMS/silence, clipping, SNR, and spectral flatness heuristics, and gracefully returns `"unknown"` (`0.0`) on invalid or insufficient uploads rather than crashing with HTTP 500.
 
 ---
 
@@ -68,19 +65,24 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 voice-attribute-assessment/
 ├── app/
 │   ├── __init__.py
-│   ├── main.py          # FastAPI entry point, GET /healthz, POST /analyze skeleton
-│   ├── models.py        # Pydantic response contracts (Attribute, AnalyzeResponse)
-│   ├── audio.py         # Audio decoding & quality assessment (stubs)
-│   └── inference.py     # Predictor class (stub)
-├── tests/
-│   ├── __init__.py
-│   └── test_analyze.py  # Starter pytest tests (healthz + /analyze contract)
+│   ├── main.py          # FastAPI entry point, lifespan preload, /healthz, /readyz, /analyze, /ws/analyze
+│   ├── models.py        # Strict Pydantic v2 response contracts
+│   ├── audio.py         # FFmpeg decoding, ephemeral M4A fallback, SciPy resampling, waveform normalization
+│   ├── quality.py       # Lightweight NumPy signal quality scoring (good | degraded | insufficient)
+│   ├── language.py      # SpeechBrain VoxLingua107 language identification & unknown gating
+│   ├── gender.py        # MIT-licensed ECAPA perceived vocal gender classification & unknown gating
+│   ├── inference.py     # Predictor coordinating shared-waveform independent inference
+│   └── streaming.py     # WebSocket chunk buffering, reordering, and non-overlapping progressive inference
+├── frontend/            # React 19 + TypeScript + Vite dashboard + nginx.conf & Dockerfile
+├── evaluation/          # Dataset loaders, metrics/calibration calculators, report formatter, metadata docs
+├── tests/               # Backend pytest suite (152 tests across 11 modules)
 ├── samples/
 │   └── README.md        # Instructions for sourcing local test audio (not shipped)
 ├── requirements.txt     # Pinned Python dependencies
-├── Dockerfile           # python:3.12-slim + ffmpeg + libsndfile1 + CPU PyTorch
-├── docker-compose.yml   # API service + model_cache volume
-├── .env.example         # Optional portable cache environment variables
+├── Dockerfile           # python:3.12-slim-bookworm + ffmpeg + libsndfile1 + non-root appuser
+├── docker-compose.yml   # Two-service Compose stack (api + frontend) with model_cache volume
+├── .dockerignore
+├── .env.example         # Portable runtime & threshold environment variables (no credentials)
 ├── SETUP.md             # Assessment Gemini CLI gateway setup
 └── README.md
 ```
@@ -184,27 +186,25 @@ Returns service liveness status:
 { "ok": true }
 ```
 
-### `POST /analyze` (**Route Wired; Audio Decoding & Inference Stubbed**)
+### `POST /analyze` (**Implemented**)
 
-Accepts a multipart file upload (`audio`) and returns the `AnalyzeResponse` contract:
+Accepts a multipart file upload (`audio`, max 25 MB) and returns the `AnalyzeResponse` contract:
 
 ```json
 {
   "contact_id": "550e8400-e29b-41d4-a716-446655440000",
-  "gender":      { "prediction": "unknown", "confidence": 0.0 },
+  "gender":      { "prediction": "female", "confidence": 0.9851 },
   "age_bracket": { "prediction": "unknown", "confidence": 0.0 },
-  "language":    { "prediction": "unknown", "confidence": 0.0 },
-  "processing_ms": 0,
-  "audio_quality": "insufficient"
+  "language":    { "prediction": "en", "confidence": 1.0 },
+  "processing_ms": 338,
+  "audio_quality": "good"
 }
 ```
 
-> **Current Behavior:** Calling `POST /analyze` right now invokes `load_audio()` in `app/audio.py`, which raises `NotImplementedError` until audio decoding and graceful error handling are implemented.
-
-Example request (once `app/audio.py` is implemented):
+Example request:
 
 ```bash
-curl -X POST http://localhost:8000/analyze \
+curl -X POST http://localhost:3000/analyze \
   -F "audio=@samples/sample.wav"
 ```
 
@@ -212,19 +212,25 @@ curl -X POST http://localhost:8000/analyze \
 
 ## Automated Tests
 
-Tests use `pytest` and FastAPI's `TestClient` (backed by `httpx`).
+Tests use `pytest` (backend) and `vitest` (frontend).
 
 ```bash
-# Run the full test suite
-.venv/bin/pytest
+# Run the full backend test suite (152 tests; runs offline when models are cached)
+HF_HUB_OFFLINE=1 .venv/bin/pytest -q
 
-# Run only the currently passing health check test
-.venv/bin/pytest tests/test_analyze.py -k test_healthz
+# Run frontend unit tests & production build
+cd frontend && npm run test:run && npm run build
 ```
 
-**Current Test Status:**
-- `test_healthz`: **Passes** (`GET /healthz` returns `{"ok": true}`).
-- `test_analyze_returns_contract`: **Fails currently** because `samples/sample.wav` is not shipped in the repo (see `samples/README.md`) and `load_audio()` in `app/audio.py` is still a `NotImplementedError` stub.
+---
+
+## Known Limitations
+
+- **Age bracket unimplemented:** `age_bracket` intentionally remains `{"prediction": "unknown", "confidence": 0.0}`.
+- **Uncalibrated confidence scores:** Both models emit raw/exponentiated softmax posteriors rather than statistically calibrated probabilities; scores indicate relative model preference, not correctness guarantees.
+- **Perceived vocal gender & dataset bias:** `JaesungHuh/voice-gender-classifier` estimates perceived vocal gender (`male`/`female`/`unknown`) from VoxCeleb2 celebrity interviews (adult, English-skewed speech) and never determines gender identity.
+- **Short progressive chunks:** During streaming (`WS /ws/analyze`), very short early chunks (~1.0 s) can produce transient language misclassifications before stabilizing as more speech accumulates (e.g., 5.0 s).
+- **Public evaluation corpora not bundled:** `evaluation/public_dataset/` is gitignored and ships empty; Common Voice (CC0) or VoxCeleb (gated non-commercial) must be downloaded locally before running `evaluation/scripts/run_evaluation.py` for real corpus benchmarks.
 
 ---
 
@@ -345,8 +351,6 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
   Install FFmpeg via your OS package manager (`brew install ffmpeg` on macOS, `sudo apt-get install -y ffmpeg` on Debian/Ubuntu) and confirm `ffmpeg -version` succeeds.
 - **`OSError: sndfile library not found` on Linux:**
   Install `libsndfile1` (`sudo apt-get install -y libsndfile1`), which is already included in `Dockerfile`.
-- **`FileNotFoundError: [Errno 2] No such file or directory: 'samples/sample.wav'` or `NotImplementedError` on `POST /analyze`:**
-  Expected at the current stage—`samples/sample.wav` must be generated locally per `samples/README.md`, and `app/audio.py` / `app/inference.py` are not implemented yet.
 - **SpeechBrain / TorchAudio / Hugging Face import errors (`list_audio_backends` or `use_auth_token`):**
   Ensure you are using the exact pinned versions in `requirements.txt` (`torch==2.8.0`, `torchaudio==2.8.0`, `speechbrain==1.1.2`).
 - **Hugging Face download or permission errors in Docker:**
