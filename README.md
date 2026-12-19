@@ -1,106 +1,280 @@
-# Caller Attribute Inference — Dialflo Engineering Assessment
+# Caller Attribute Inference
 
-Thanks for taking the time. This is a **hands-on, AI-assisted build**.
+A FastAPI service that infers caller attributes (such as spoken language and gender) directly from raw voice audio—without prior caller metadata—returning a structured prediction, confidence score, and audio quality flag for real-time voice AI workflows.
+
+> **Project Status:** Environment, dependencies, Docker configuration, and the FastAPI API skeleton are **implemented**. Audio decoding, audio quality scoring, ML inference, frontend UI, WebSocket streaming, and the evaluation harness are **planned / not yet implemented** (currently stubbed).
 
 ---
 
-## Background
+## Implementation Status
 
-To personalize a voice AI call, our agents need to infer **caller attributes from audio alone**, with no prior data about the contact. Your task is a backend service that takes caller audio and returns an estimated attribute, with a confidence score.
+| Component | Status | Notes |
+| :--- | :--- | :--- |
+| Python 3.12 & pinned dependency stack | **Implemented** | `requirements.txt` (FastAPI, Uvicorn, Pydantic, PyTorch 2.8, TorchAudio 2.8, SpeechBrain 1.1.2, pytest, HTTPX) |
+| FastAPI skeleton & `GET /healthz` | **Implemented** | `app/main.py`, `app/models.py` |
+| `POST /analyze` route & response schema | **Partially Implemented** | Request/response contract & timing are wired; calls stubbed `app/audio.py` and `app/inference.py` |
+| Docker & Docker Compose config | **Implemented** | `Dockerfile`, `docker-compose.yml`, `.env.example` (CPU-only PyTorch wheels, `ffmpeg`, `libsndfile1`, `model_cache` volume) |
+| Audio decoding & quality assessment (`app/audio.py`) | **Planned (Stub)** | `load_audio` currently raises `NotImplementedError`; `assess_quality` returns `"insufficient"` |
+| Primary feature: Language identification (`app/inference.py`) | **Planned (Stub)** | `Predictor.predict` currently returns `"unknown"` (`0.0` confidence) |
+| Secondary feature (bonus): Gender classification | **Planned (Not Implemented)** | Will extend `Predictor.predict` once primary language ID is complete |
+| Minimal frontend UI (record / upload) | **Planned (Not Implemented)** | No frontend files exist yet |
+| WebSocket streaming endpoint | **Planned (Not Implemented)** | Bonus feature for progressive chunk predictions |
+| Evaluation harness & dataset script | **Planned (Not Implemented)** | Bonus script for accuracy and confidence calibration |
 
-## Your task
+---
 
-**Pick ONE** of these to implement well:
+## Features
 
-1. **Gender** — `male | female | unknown`
-2. **Age bracket** — `18-30 | 31-45 | 46-60 | 60+ | unknown`
-3. **Language / accent** — best-effort language or accent of the speaker
+### Primary Feature: Language Identification (**Planned**)
+- **Goal:** Identify the spoken language of a caller from short audio clips (targeting `< 500 ms` end-to-end latency on a 5-second audio chunk) and populate `language: { "prediction": "<code>", "confidence": <float> }` in `POST /analyze`.
+- **Planned Approach:** Pretrained [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`) operating on 16 kHz mono waveforms decoded by FFmpeg.
+- **Current State:** `Predictor` in `app/inference.py` is a stub returning `prediction="unknown"` and `confidence=0.0`.
 
-Build a service around the attribute you chose:
+### Secondary Feature: Gender Classification (**Planned — Bonus**)
+- **Goal:** Estimate caller gender (`male | female | unknown`) with a confidence score alongside language identification so a second attribute is populated in `POST /analyze`.
+- **Current State:** Not yet implemented (`gender` currently returns `"unknown"` with `0.0` confidence).
 
-- **Task 1 — Audio ingestion.** Accept audio over HTTP (`multipart` upload is fine). Handle real-world conditions: noisy environments, compressed codecs.
-- **Task 2 — Inference.** Estimate your chosen attribute from the audio. Any approach: a pretrained model, acoustic feature extraction, or a hybrid pipeline. Reason about your choice.
-- **Task 3 — API.** Expose a clean `POST /analyze` returning the contract below, with a confidence score and an `audio_quality` flag. Low-latency enough for real-time calls.
-- **Task 4 — A simple UI.** A small page where someone can **record or upload audio and see the prediction + confidence**. Wire it front-to-back. Keep it minimal — function over polish.
-- **Task 5 — Reliability & ops.** Fail gracefully, add basic logging/timing, and containerize (`docker compose up` should work with only public model weights).
+### Audio Ingestion & Quality Assessment (**Planned**)
+- **Goal:** Decode uploaded audio (`WAV`, `MP3`, `WebM/Opus`, etc.) into a 16 kHz mono `float32` waveform via FFmpeg, assess signal quality (`good | degraded | insufficient`) using duration, energy/RMS, SNR, and clipping heuristics, and fail gracefully on invalid uploads instead of returning HTTP 500.
+- **Current State:** `load_audio` and `assess_quality` in `app/audio.py` are stubs.
 
-### API contract
+---
 
-`POST /analyze` — multipart audio upload. Return the attribute you implemented; leave the others as `"unknown"`.
+## Technology Stack
+
+| Tool | Role in This Project | Official Documentation |
+| :--- | :--- | :--- |
+| **Python 3.12** | Runtime aligned across local `.venv` and `Dockerfile` (`python:3.12-slim`) | [docs.python.org/3.12](https://docs.python.org/3.12/) |
+| **FastAPI** (`0.115.5`) | Async HTTP/multipart API framework and OpenAPI schema generation | [fastapi.tiangolo.com](https://fastapi.tiangolo.com/) |
+| **Uvicorn** (`0.32.1`) | ASGI server running the FastAPI application | [www.uvicorn.org](https://www.uvicorn.org/) |
+| **Pydantic** (`2.10.3`) | Request/response schema validation (`Attribute`, `AnalyzeResponse`) | [docs.pydantic.dev/latest](https://docs.pydantic.dev/latest/) |
+| **FFmpeg** (system binary) | Decoding and resampling compressed/browser audio formats to 16 kHz mono PCM | [ffmpeg.org/documentation.html](https://ffmpeg.org/documentation.html) |
+| **SpeechBrain** (`1.1.2`) | Pretrained spoken language identification (`EncoderClassifier`) | [speechbrain.readthedocs.io](https://speechbrain.readthedocs.io/) |
+| **PyTorch & TorchAudio** (`2.8.0`) | Tensor runtime and audio model execution backend required by SpeechBrain | [pytorch.org/docs/stable](https://pytorch.org/docs/stable/index.html) |
+| **NumPy** (`2.1.3`) | In-memory waveform array manipulation | [numpy.org/doc/stable](https://numpy.org/doc/stable/) |
+| **pytest** (`8.3.4`) | Automated test runner | [docs.pytest.org/en/stable](https://docs.pytest.org/en/stable/) |
+| **HTTPX** (`0.28.1`) | HTTP client required by FastAPI's `TestClient` | [www.python-httpx.org](https://www.python-httpx.org/) |
+| **Docker & Docker Compose** | Reproducible containerized deployment with public model caching | [docs.docker.com/compose](https://docs.docker.com/compose/) |
+
+> **Dependency Compatibility Note:** `torch==2.8.0`, `torchaudio==2.8.0`, and `speechbrain==1.1.2` are pinned together to avoid `torchaudio >= 2.9` `torchcodec` binary coupling and older SpeechBrain (`<= 1.0.3`) `torchaudio.list_audio_backends()` / `huggingface_hub` (`use_auth_token`) breakages.
+
+---
+
+## Project Structure
+
+```text
+voice-attribute-assessment/
+├── app/
+│   ├── __init__.py
+│   ├── main.py          # FastAPI entry point, GET /healthz, POST /analyze skeleton
+│   ├── models.py        # Pydantic response contracts (Attribute, AnalyzeResponse)
+│   ├── audio.py         # Audio decoding & quality assessment (stubs)
+│   └── inference.py     # Predictor class (stub)
+├── tests/
+│   ├── __init__.py
+│   └── test_analyze.py  # Starter pytest tests (healthz + /analyze contract)
+├── samples/
+│   └── README.md        # Instructions for sourcing local test audio (not shipped)
+├── requirements.txt     # Pinned Python dependencies
+├── Dockerfile           # python:3.12-slim + ffmpeg + libsndfile1 + CPU PyTorch
+├── docker-compose.yml   # API service + model_cache volume
+├── .env.example         # Optional portable cache environment variables
+├── SETUP.md             # Assessment Gemini CLI gateway setup
+└── README.md
+```
+
+---
+
+## Local Setup
+
+### 1. Python Environment Setup
+
+Python **3.12** is required (aligned with `Dockerfile`). Older system Python versions such as Python 3.9 are **not compatible** with the pinned NumPy, PyTorch, TorchAudio, and Pydantic versions.
+
+```bash
+# Verify Python 3.12 is available (macOS Homebrew example: brew install python@3.12)
+python3.12 --version
+
+# Create and activate a virtual environment
+python3.12 -m venv .venv
+source .venv/bin/activate
+```
+
+### 2. FFmpeg Installation & Verification
+
+**FFmpeg** is a required system dependency (not installed via `pip`). On Debian/Ubuntu Linux, `libsndfile1` is also required by `soundfile` (a SpeechBrain dependency).
+
+```bash
+# macOS
+brew install ffmpeg
+
+# Debian / Ubuntu
+sudo apt-get update && sudo apt-get install -y ffmpeg libsndfile1
+
+# Verify FFmpeg is on PATH
+ffmpeg -version
+```
+
+### 3. Dependency Installation
+
+```bash
+pip install --upgrade pip
+pip install -r requirements.txt
+pip check
+```
+
+### 4. Environment Variables & Pretrained Model Weight Setup
+
+No API keys, credentials, or machine-specific paths are required by the application. Public model weights will be downloaded from Hugging Face on startup/first load once `app/inference.py` is implemented.
+
+Optional cache environment variables are documented in `.env.example`:
+
+```dotenv
+HF_HOME=.cache/huggingface
+TORCH_HOME=.cache/torch
+SPEECHBRAIN_CACHE_DIR=.cache/speechbrain
+HF_HUB_DISABLE_TELEMETRY=1
+```
+
+If desired for local runs, copy `.env.example` to `.env` (`.env` is gitignored) or export those variables in your shell so downloaded weights are cached cleanly inside the workspace or a mounted volume.
+
+---
+
+## Running the Application
+
+### Backend Startup
+
+```bash
+source .venv/bin/activate
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Once running:
+- Health check: `http://localhost:8000/healthz`
+- Interactive OpenAPI docs: `http://localhost:8000/docs`
+
+### Frontend Startup
+
+**Not applicable yet** — no frontend UI has been implemented yet. Once implemented, a minimal web page will allow recording microphone audio or uploading an audio file and viewing the predicted attribute, confidence, `audio_quality`, and `processing_ms` via `POST /analyze`.
+
+---
+
+## API Endpoints
+
+### `GET /healthz` (**Implemented**)
+
+Returns service liveness status:
+
+```json
+{ "ok": true }
+```
+
+### `POST /analyze` (**Route Wired; Audio Decoding & Inference Stubbed**)
+
+Accepts a multipart file upload (`audio`) and returns the `AnalyzeResponse` contract:
 
 ```json
 {
-  "contact_id": "uuid",
-  "gender":      { "prediction": "male|female|unknown", "confidence": 0.87 },
-  "age_bracket": { "prediction": "18-30|31-45|46-60|60+|unknown", "confidence": 0.63 },
-  "language":    { "prediction": "en|hi|...|unknown", "confidence": 0.5 },
-  "processing_ms": 142,
-  "audio_quality": "good|degraded|insufficient"
+  "contact_id": "550e8400-e29b-41d4-a716-446655440000",
+  "gender":      { "prediction": "unknown", "confidence": 0.0 },
+  "age_bracket": { "prediction": "unknown", "confidence": 0.0 },
+  "language":    { "prediction": "unknown", "confidence": 0.0 },
+  "processing_ms": 0,
+  "audio_quality": "insufficient"
 }
 ```
 
-## Constraints & considerations
+> **Current Behavior:** Calling `POST /analyze` right now invokes `load_audio()` in `app/audio.py`, which raises `NotImplementedError` until audio decoding and graceful error handling are implemented.
 
-**Time:** up to **6 hours**\
-· **AI:** [Gemini CLI](https://github.com/google-gemini/gemini-cli) routed through a key we give you (see [SETUP.md](https://github.com/digicrowapp/voice-attribute-assessment/blob/main/SETUP.md)).\
-Use it however you'd actually work.
-
-- **Real-world audio** — calls have background, road, and environmental noise. Degrade gracefully and surface `audio_quality` rather than silently returning garbage.
-- **Latency** — aim for end-to-end inference under **500ms** on a 5-second chunk.
-- **Privacy** — treat audio as PII; don't persist it beyond the request. Note how you ensure that.
-- **Portability** — runs via `docker compose up` with no external deps beyond public model weights.
-
-## Bonus
-
-- **Real-time streaming** — a WebSocket endpoint emitting progressive predictions as chunks arrive.
-- **A second attribute** — add one of the other two.
-- **Eval harness** — a script that runs your model against a public dataset (e.g. Mozilla Common Voice) and prints accuracy + confidence calibration.
-
-## Submitting your work
-
-Reply to your invitation email with the repo link and we'll get back to you.
-
-## What's here
-
-```
-app/
-  main.py        FastAPI skeleton — POST /analyze returning the contract (stubbed)
-  inference.py   predict() — IMPLEMENT your chosen attribute here
-  audio.py       audio loading/decoding helpers (stubs)
-tests/
-  test_analyze.py  a stub test to extend
-samples/
-  README.md      how to grab a sample audio clip (we don't ship audio)
-Dockerfile, docker-compose.yml, requirements.txt
-```
-
-## Running it
-
-### Prerequisites
-
-- **Python 3.12** (aligned with `Dockerfile`; Python 3.9 is not compatible with the pinned NumPy/PyTorch/SpeechBrain stack)
-- **FFmpeg** (required system dependency for decoding uploaded/browser audio formats such as WAV, MP3, WebM/Opus):
-  - macOS: `brew install ffmpeg`
-  - Debian/Ubuntu: `sudo apt-get install -y ffmpeg libsndfile1`
-
-### Local setup
+Example request (once `app/audio.py` is implemented):
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload       # on :8000
-# then POST an audio file to /analyze, and build your UI against it
+curl -X POST http://localhost:8000/analyze \
+  -F "audio=@samples/sample.wav"
 ```
 
-Optional cache environment variables are listed in `.env.example` (`HF_HOME`, `TORCH_HOME`, `SPEECHBRAIN_CACHE_DIR`, `HF_HUB_DISABLE_TELEMETRY`). No credentials or machine-specific paths are required.
+---
 
-## Suggested tools
+## Automated Tests
 
-`pyannote.audio` · `SpeechBrain` · `openSMILE` · `librosa` · `Whisper` · `FastAPI` · `ffmpeg` · Mozilla Common Voice · VoxCeleb — but use anything you like.
+Tests use `pytest` and FastAPI's `TestClient` (backed by `httpx`).
 
-## A note
+```bash
+# Run the full test suite
+.venv/bin/pytest
 
-**Use the provided key** (see `SETUP.md`) for your AI usage.
+# Run only the currently passing health check test
+.venv/bin/pytest tests/test_analyze.py -k test_healthz
+```
 
-Good luck, and have fun with it.
+**Current Test Status:**
+- `test_healthz`: **Passes** (`GET /healthz` returns `{"ok": true}`).
+- `test_analyze_returns_contract`: **Fails currently** because `samples/sample.wav` is not shipped in the repo (see `samples/README.md`) and `load_audio()` in `app/audio.py` is still a `NotImplementedError` stub.
+
+---
+
+## Docker & Docker Compose
+
+The `Dockerfile` uses `python:3.12-slim`, installs `ffmpeg` and `libsndfile1`, installs CPU-only PyTorch/TorchAudio wheels (`https://download.pytorch.org/whl/cpu`) followed by `requirements.txt`, and configures portable `/app/.cache` paths. `docker-compose.yml` mounts a named `model_cache` volume at `/app/.cache` so public model weights persist across container restarts without private credentials or host-specific paths.
+
+```bash
+# Build and start the API container
+docker compose up --build
+
+# Run in detached mode
+docker compose up --build -d
+
+# Stop and remove containers (keep cached weights volume)
+docker compose down
+```
+
+Verify the containerized service:
+
+```bash
+curl http://localhost:8000/healthz
+```
+
+---
+
+## Planned Features (Not Yet Implemented)
+
+### Real-Time WebSocket Streaming (**Planned — Bonus**)
+- **Planned Design:** A WebSocket endpoint (e.g., `WS /ws/analyze`) that accepts binary PCM/encoded audio chunks over a live connection, buffers a sliding audio window in memory, runs incremental quality checks and SpeechBrain inference as chunks accumulate, and emits progressive JSON attribute + confidence updates back to the caller/UI until the stream closes.
+
+### Evaluation Harness & Dataset Requirements (**Planned — Bonus**)
+- **Planned Design:** An offline evaluation script that runs the inference pipeline against labeled public speech datasets and reports classification accuracy, per-class metrics, latency distribution, and confidence calibration.
+- **Dataset Requirements:**
+  - **Language Identification:** [Mozilla Common Voice](https://commonvoice.mozilla.org/en/datasets) (speaker language metadata) or VoxLingua107 evaluation clips.
+  - **Gender Classification (secondary attribute):** Mozilla Common Voice (clips with `gender` metadata) or VoxCeleb.
+  - Audio files are not shipped in this repository; see `samples/README.md` for creating a local `samples/sample.wav` for manual smoke testing.
+
+---
+
+## Privacy Approach
+
+Caller audio is treated as PII:
+- **In-memory processing only:** `app/main.py` reads uploaded bytes into memory (`await audio.read()`) solely for the lifetime of the request and never writes caller audio to permanent storage, databases, or logs.
+- **No persistent artifacts:** As FFmpeg decoding (`app/audio.py`) and streaming are implemented, decoding will run via in-memory pipes (`stdin`/`stdout`)—or, if any format requires a temporary buffer, strictly ephemeral cleanup within the request lifecycle—so no audio survives after the response is returned.
+
+---
+
+## Troubleshooting
+
+- **`numpy==2.1.3` / `torch` fails to install or `python3 --version` shows Python 3.9:**
+  System Python 3.9 is incompatible with the pinned stack. Explicitly create the virtual environment with Python 3.12 (`python3.12 -m venv .venv`).
+- **`RuntimeError: The starlette.testclient module requires the httpx package to be installed`:**
+  Make sure dependencies were installed from the updated `requirements.txt` inside `.venv` (`httpx==0.28.1` is included).
+- **`ffmpeg: command not found` or audio decode failures:**
+  Install FFmpeg via your OS package manager (`brew install ffmpeg` on macOS, `sudo apt-get install -y ffmpeg` on Debian/Ubuntu) and confirm `ffmpeg -version` succeeds.
+- **`OSError: sndfile library not found` on Linux:**
+  Install `libsndfile1` (`sudo apt-get install -y libsndfile1`), which is already included in `Dockerfile`.
+- **`FileNotFoundError: [Errno 2] No such file or directory: 'samples/sample.wav'` or `NotImplementedError` on `POST /analyze`:**
+  Expected at the current stage—`samples/sample.wav` must be generated locally per `samples/README.md`, and `app/audio.py` / `app/inference.py` are not implemented yet.
+- **SpeechBrain / TorchAudio / Hugging Face import errors (`list_audio_backends` or `use_auth_token`):**
+  Ensure you are using the exact pinned versions in `requirements.txt` (`torch==2.8.0`, `torchaudio==2.8.0`, `speechbrain==1.1.2`).
+- **Hugging Face download or permission errors in Docker:**
+  Confirm outbound HTTPS access to `huggingface.co` for public model weights and that `HF_HOME` / `SPEECHBRAIN_CACHE_DIR` point to a writable directory (`/app/.cache` in Docker).
+
+---
+
+*Assessment Gemini CLI gateway setup instructions remain in [SETUP.md](SETUP.md).*
