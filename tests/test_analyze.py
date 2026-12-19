@@ -27,9 +27,24 @@ from app.audio import (
 import app.audio as audio_module
 import app.main as main_module
 from app.main import app
+from app.models import Attribute
 from app.quality import QualityThresholds, assess_quality_report
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _mock_predictor_for_ingestion_tests(monkeypatch):
+    """Keep ingestion/quality tests deterministic and independent of model weight downloads."""
+    monkeypatch.setattr(
+        main_module.predictor,
+        "predict_audio",
+        lambda audio_data: {
+            "gender": Attribute(),
+            "age_bracket": Attribute(),
+            "language": Attribute(prediction="en", confidence=0.9),
+        },
+    )
 
 
 def _make_wav_bytes(
@@ -338,9 +353,14 @@ def test_insufficient_audio_does_not_call_predictor(monkeypatch):
     def _spy_predict(*args, **kwargs):
         nonlocal predict_calls
         predict_calls += 1
-        return main_module.predictor.predict.__wrapped__(*args, **kwargs)  # pragma: no cover
+        return {
+            "gender": Attribute(),
+            "age_bracket": Attribute(),
+            "language": Attribute(),
+        }
 
     monkeypatch.setattr(main_module.predictor, "predict", _spy_predict)
+    monkeypatch.setattr(main_module.predictor, "predict_audio", _spy_predict)
 
     # Silence WAV
     silent_wav = _make_wav_bytes(duration_sec=2.0, amplitude=0.0)

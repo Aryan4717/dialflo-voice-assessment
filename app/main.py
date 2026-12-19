@@ -8,6 +8,7 @@ and are never persisted beyond request handling.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 import time
 from typing import Annotated
@@ -21,8 +22,16 @@ from app.models import AnalyzeResponse, Attribute
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Caller Attribute Inference")
 predictor = Predictor()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    predictor.load()
+    yield
+
+
+app = FastAPI(title="Caller Attribute Inference", lifespan=lifespan)
 
 
 async def _read_upload_bounded(audio: UploadFile, max_bytes: int = MAX_AUDIO_BYTES) -> bytes:
@@ -79,7 +88,7 @@ async def analyze(
             "language": Attribute(),
         }
     else:
-        attrs = predictor.predict(audio_data.waveform, audio_data.sample_rate)
+        attrs = predictor.predict_audio(audio_data)
 
     processing_ms = int((time.perf_counter() - t0) * 1000)
     logger.info(
