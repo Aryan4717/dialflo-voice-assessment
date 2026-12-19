@@ -224,7 +224,7 @@ async def readyz() -> JSONResponse | ReadinessResponse:
     is_ready = predictor.is_ready
     payload = ReadinessResponse(
         ready=is_ready,
-        models={"language": "ready" if is_ready else "unavailable"},
+        models=predictor.model_statuses(),
     )
     if not is_ready:
         return JSONResponse(status_code=503, content=payload.model_dump())
@@ -354,10 +354,12 @@ async def analyze(
     )
     if audio_data.quality != "insufficient":
         logger.info(
-            "Language inference completed contact_id=%s lang=%s conf=%.4f inference_ms=%d",
+            "Inference completed contact_id=%s lang=%s lang_conf=%.4f gender=%s gender_conf=%.4f inference_ms=%d",
             resolved_contact_id,
             response.language.prediction,
             response.language.confidence,
+            response.gender.prediction,
+            response.gender.confidence,
             inference_ms,
         )
     logger.info(
