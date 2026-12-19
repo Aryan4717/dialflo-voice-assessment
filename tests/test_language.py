@@ -15,7 +15,12 @@ import torch
 
 from app.audio import AudioData, TARGET_SR, ingest_audio
 from app.inference import Predictor, _validate_language_attribute
-from app.language import LanguageConfig, LanguageIdentifier, _compute_confidence_from_log_score
+from app.language import (
+    LanguageConfig,
+    LanguageIdentifier,
+    LanguagePrediction,
+    _compute_confidence_from_log_score,
+)
 import app.main as main_module
 from app.main import app
 
@@ -211,7 +216,8 @@ def test_api_lifespan_loads_once_and_analyze_handles_model_failure(monkeypatch):
 
 def test_real_speech_recording_english_identification():
     cache_dir = Path(os.getenv("SPEECHBRAIN_CACHE_DIR", ".cache/speechbrain")) / "lang-id-voxlingua107-ecapa"
-    if not (cache_dir / "hyperparams.yaml").exists():
+    required_files = ("hyperparams.yaml", "embedding_model.ckpt", "classifier.ckpt", "label_encoder.ckpt")
+    if not all((cache_dir / name).exists() for name in required_files):
         pytest.skip("Pretrained SpeechBrain weights not cached locally")
     if shutil.which("say") is None:
         pytest.skip("macOS 'say' TTS not available to synthesize real English speech")
@@ -457,4 +463,95 @@ def test_insufficient_audio_and_env_config(monkeypatch):
     valid_attr = _validate_language_attribute("en", 0.87654)
     assert valid_attr.prediction == "en"
     assert valid_attr.confidence == 0.8765
+
+
+def test_empty_waveform_and_insufficient_audio_skip_classifier():
+    fake = _FakeClassifier(label="en: English", top_idx=20, top_prob=0.95)
+    identifier = LanguageIdentifier()
+    identifier._classifier = fake
+
+    empty_pred = identifier.predict(np.array([], dtype=np.float32), TARGET_SR)
+    assert empty_pred.language == "unknown"
+    assert empty_pred.confidence == 0.0
+    assert fake.calls == 0
+
+    insufficient_audio = AudioData(
+        waveform=np.ones(TARGET_SR, dtype=np.float32) * 0.1,
+        sample_rate=TARGET_SR,
+        duration_sec=1.0,
+        quality="insufficient",
+    )
+    insuff_pred = identifier.predict_audio(insufficient_audio)
+    assert insuff_pred.language == "unknown"
+    assert insuff_pred.confidence == 0.0
+    assert insuff_pred.rejection_reason == "insufficient_audio_quality"
+    assert fake.calls == 0
+
+    predictor = Predictor(language_identifier=identifier)
+    attrs = predictor.predict_audio(insufficient_audio)
+    assert attrs["language"].prediction == "unknown"
+    assert attrs["language"].confidence == 0.0
+    assert fake.calls == 0
+
+
+def test_malformed_model_outputs_handled_gracefully():
+    identifier = LanguageIdentifier()
+
+    # Empty text_lab / explicit 'unknown' label
+    probs = torch.full((1, 107), float(np.log(0.005)), dtype=torch.float32)
+    probs[0, 20] = float(np.log(0.9))
+    identifier._classifier = _RawScoreClassifier(
+        out_prob=probs,
+        score=torch.tensor([float(np.log(0.9))], dtype=torch.float32),
+        index=torch.tensor([20], dtype=torch.long),
+        text_lab=[],
+    )
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    assert identifier.predict(wave, TARGET_SR).language == "unknown"
+
+    identifier._classifier = _RawScoreClassifier(
+        out_prob=probs,
+        score=torch.tensor([float(np.log(0.9))], dtype=torch.float32),
+        index=torch.tensor([20], dtype=torch.long),
+        text_lab=["unknown"],
+    )
+    assert identifier.predict(wave, TARGET_SR).language == "unknown"
+
+    # Non-tuple return value from classify_batch
+    class _MalformedClassifier:
+        def classify_batch(self, wavs: torch.Tensor):
+            return None
+
+    identifier._classifier = _MalformedClassifier()
+    malformed_pred = identifier.predict(wave, TARGET_SR)
+    assert malformed_pred.language == "unknown"
+    assert malformed_pred.confidence == 0.0
+    assert malformed_pred.rejection_reason == "inference_error"
+
+
+@pytest.mark.parametrize(
+    "bad_confidence",
+    [-0.5, -0.0001, 0.0, 1.0001, 1.5, 99.0, float("nan"), float("inf"), float("-inf"), True, False],
+)
+def test_out_of_range_confidence_values_rejected_by_predictor(bad_confidence, monkeypatch):
+    attr = _validate_language_attribute("en", bad_confidence)  # type: ignore[arg-type]
+    assert attr.prediction == "unknown"
+    assert attr.confidence == 0.0
+
+    identifier = LanguageIdentifier()
+    monkeypatch.setattr(
+        identifier,
+        "predict",
+        lambda _w, _sr: LanguagePrediction(
+            language="en",
+            label="en: English",
+            confidence=bad_confidence,  # type: ignore[arg-type]
+            low_confidence=False,
+        ),
+    )
+    predictor = Predictor(language_identifier=identifier)
+    attrs = predictor.predict(np.ones(TARGET_SR, dtype=np.float32) * 0.1, TARGET_SR)
+    assert attrs["language"].prediction == "unknown"
+    assert attrs["language"].confidence == 0.0
+
 
