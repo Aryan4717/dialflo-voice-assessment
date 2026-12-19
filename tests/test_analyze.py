@@ -151,7 +151,8 @@ def _assert_contract_shape(body: dict) -> None:
     assert body["audio_quality"] in {"good", "degraded", "insufficient"}
     for attr_key in ("gender", "age_bracket", "language"):
         assert set(body[attr_key].keys()) == {"prediction", "confidence"}
-    assert body["gender"] == {"prediction": "unknown", "confidence": 0.0}
+    assert body["gender"]["prediction"] in {"male", "female", "unknown"}
+    assert 0.0 <= body["gender"]["confidence"] <= 1.0
     assert body["age_bracket"] == {"prediction": "unknown", "confidence": 0.0}
 
 
@@ -628,6 +629,7 @@ def test_analyze_successful_language_prediction_with_mocked_model(monkeypatch):
         "_classifier",
         _MockSpeechBrainModel(),
     )
+    monkeypatch.setattr(main_module.predictor.gender_classifier, "_load_error", "mocked_offline")
 
     speech_wav = _make_speech_like_wav_bytes(duration_sec=2.5)
     res = client.post("/analyze", files={"audio": ("speech.wav", speech_wav, "audio/wav")})
@@ -655,6 +657,7 @@ def test_analyze_model_inference_failure_fails_gracefully(monkeypatch):
         "_classifier",
         _BrokenClassifier(),
     )
+    monkeypatch.setattr(main_module.predictor.gender_classifier, "_load_error", "mocked_offline")
 
     res = client.post(
         "/analyze",

@@ -115,7 +115,7 @@ describe("Atrium Voice Attribute Dashboard", () => {
       new Response(
         JSON.stringify({
           contact_id: "550e8400-e29b-41d4-a716-446655440000",
-          gender: { prediction: "unknown", confidence: 0.0 },
+          gender: { prediction: "female", confidence: 0.885 },
           age_bracket: { prediction: "unknown", confidence: 0.0 },
           language: { prediction: "en", confidence: 0.914 },
           processing_ms: 118,
@@ -129,6 +129,8 @@ describe("Atrium Voice Attribute Dashboard", () => {
       expect(screen.getByText("English")).toBeInTheDocument();
     });
     expect(screen.getByText("91.4%")).toBeInTheDocument();
+    expect(screen.getByText("Female")).toBeInTheDocument();
+    expect(screen.getByText("88.5%")).toBeInTheDocument();
     expect(screen.getByText("118 ms")).toBeInTheDocument();
     expect(screen.getByText(/Quality: good/i)).toBeInTheDocument();
     expect(screen.getByText("550e8400-e29b-41d4-a716-446655440000")).toBeInTheDocument();

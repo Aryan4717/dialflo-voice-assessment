@@ -158,7 +158,11 @@ def test_language_identifier_accepts_audio_data_from_preprocessing():
     assert pred.language == "fr"
     assert abs(pred.confidence - 0.83) < 1e-4
 
-    predictor = Predictor(language_identifier=identifier)
+    from app.gender import GenderClassifier
+
+    offline_gender = GenderClassifier()
+    offline_gender._load_error = "skipped_in_language_unit_test"
+    predictor = Predictor(language_identifier=identifier, gender_classifier=offline_gender)
     attrs = predictor.predict_audio(audio_data)
     assert attrs["language"].prediction == "fr"
     assert abs(attrs["language"].confidence - 0.83) < 1e-4
@@ -175,6 +179,7 @@ def test_api_lifespan_loads_once_and_analyze_handles_model_failure(monkeypatch):
         main_module.predictor.language_identifier._classifier = _FakeClassifier(
             label="en: English", top_idx=20, top_prob=0.94
         )
+        main_module.predictor.gender_classifier._load_error = "skipped_in_language_unit_test"
         return True
 
     monkeypatch.setattr(main_module.predictor, "load", _fake_load)
@@ -251,6 +256,7 @@ def test_real_speech_recording_english_identification():
     # Also test end-to-end HTTP POST /analyze with real Predictor
     original_identifier = main_module.predictor.language_identifier
     main_module.predictor.language_identifier = real_identifier
+    main_module.predictor.gender_classifier._load_error = main_module.predictor.gender_classifier._load_error or "skipped"
     try:
         res = TestClient(app).post("/analyze", files={"audio": ("english.wav", speech_wav, "audio/wav")})
     finally:
@@ -375,7 +381,11 @@ def test_low_confidence_prediction_returns_unknown_and_preserves_contract():
     assert strict_pred.rejection_reason == "below_confidence_threshold"
 
     # API response contract returns unknown + 0.0 confidence consistently
-    predictor = Predictor(language_identifier=identifier)
+    from app.gender import GenderClassifier
+
+    offline_gender = GenderClassifier()
+    offline_gender._load_error = "skipped_in_language_unit_test"
+    predictor = Predictor(language_identifier=identifier, gender_classifier=offline_gender)
     attrs = predictor.predict(wave, TARGET_SR)
     assert attrs["language"].prediction == "unknown"
     assert attrs["language"].confidence == 0.0
@@ -549,7 +559,11 @@ def test_out_of_range_confidence_values_rejected_by_predictor(bad_confidence, mo
             low_confidence=False,
         ),
     )
-    predictor = Predictor(language_identifier=identifier)
+    from app.gender import GenderClassifier
+
+    offline_gender = GenderClassifier()
+    offline_gender._load_error = "skipped_in_language_unit_test"
+    predictor = Predictor(language_identifier=identifier, gender_classifier=offline_gender)
     attrs = predictor.predict(np.ones(TARGET_SR, dtype=np.float32) * 0.1, TARGET_SR)
     assert attrs["language"].prediction == "unknown"
     assert attrs["language"].confidence == 0.0

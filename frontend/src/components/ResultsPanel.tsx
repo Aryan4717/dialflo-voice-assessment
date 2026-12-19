@@ -208,6 +208,9 @@ export function ResultsPanel({
                     }}
                   />
                 </div>
+                <p className="attribute-footnote">
+                  Estimated perceived vocal gender category (uncalibrated ECAPA softmax score).
+                </p>
               </>
             )}
           </article>

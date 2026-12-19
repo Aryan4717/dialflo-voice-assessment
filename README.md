@@ -30,9 +30,11 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 - **Planned Approach:** Pretrained [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`) operating on 16 kHz mono waveforms decoded by FFmpeg.
 - **Current State:** `Predictor` in `app/inference.py` is a stub returning `prediction="unknown"` and `confidence=0.0`.
 
-### Secondary Feature: Gender Classification (**Planned — Bonus**)
-- **Goal:** Estimate caller gender (`male | female | unknown`) with a confidence score alongside language identification so a second attribute is populated in `POST /analyze`.
-- **Current State:** Not yet implemented (`gender` currently returns `"unknown"` with `0.0` confidence).
+### Secondary Feature: Gender Classification (`app/gender.py` — **Component Implemented**)
+- **Model & License:** [`JaesungHuh/voice-gender-classifier`](https://huggingface.co/JaesungHuh/voice-gender-classifier) (`ECAPA_gender` derived from `TaoRuijie/ECAPA-TDNN`, **MIT License**), ~61.9 MB public `model.safetensors` loaded once via `huggingface_hub.PyTorchModelHubMixin` + `safetensors==0.8.0` on CPU (`~38–48 ms` per clip) without paid APIs or `transformers`.
+- **Input & Score Semantics:** Consumes the shared 16 kHz mono `float32` `AudioData` waveform (`[1, time]`) and outputs 2 raw unnormalized logits (`{0: "male", 1: "female"}`) converted via `softmax(logits, dim=-1)`. This value is an **uncalibrated softmax score**—not a calibrated probability or guarantee that the predicted category is correct.
+- **Thresholds & Abstention:** Abstains with `"unknown"` (`0.0`) when below `GENDER_MIN_CONFIDENCE` (`0.60` default on `good` audio), below `GENDER_DEGRADED_MIN_CONFIDENCE` (`0.75` default on `degraded` audio), on `insufficient` audio, or on invalid/non-finite outputs or unexpected category labels.
+- **Limitations & Dataset Bias:** Estimates **perceived vocal gender categories** from acoustic features trained on VoxCeleb2 (YouTube celebrity interviews skewed toward adult/English speech and binary labels). Vocal pitch and timbre vary across age, language, health, and microphone acoustics; predictions never represent a speaker's actual gender identity. (Wiring `GenderClassifier` into `POST /analyze` `Predictor` is handled separately.)
 
 ### Audio Ingestion & Quality Assessment (**Planned**)
 - **Goal:** Decode uploaded audio (`WAV`, `MP3`, `WebM/Opus`, etc.) into a 16 kHz mono `float32` waveform via FFmpeg, assess signal quality (`good | degraded | insufficient`) using duration, energy/RMS, SNR, and clipping heuristics, and fail gracefully on invalid uploads instead of returning HTTP 500.

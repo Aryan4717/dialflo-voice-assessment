@@ -103,7 +103,7 @@ export function Sidebar({
               <span>{statusLabel}</span>
             </div>
             <p className="status-meta">
-              Endpoint: <code>POST /analyze</code> · SpeechBrain VoxLingua107
+              Endpoint: <code>POST /analyze</code> · VoxLingua107 + ECAPA Gender
             </p>
           </div>
 

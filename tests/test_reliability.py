@@ -31,14 +31,30 @@ def test_readyz_reflects_model_readiness(monkeypatch):
     client = TestClient(app)
 
     monkeypatch.setattr(main_module.predictor.language_identifier, "_classifier", None)
+    monkeypatch.setattr(main_module.predictor.gender_classifier, "_model", None)
     r_unavail = client.get("/readyz")
     assert r_unavail.status_code == 503
-    assert r_unavail.json() == {"ready": False, "models": {"language": "unavailable"}}
+    assert r_unavail.json() == {
+        "ready": False,
+        "models": {"language": "unavailable", "gender": "unavailable"},
+    }
 
+    # Partial readiness (only language loaded) still reports 503 with exact model statuses
     monkeypatch.setattr(main_module.predictor.language_identifier, "_classifier", object())
+    r_partial = client.get("/readyz")
+    assert r_partial.status_code == 503
+    assert r_partial.json() == {
+        "ready": False,
+        "models": {"language": "ready", "gender": "unavailable"},
+    }
+
+    monkeypatch.setattr(main_module.predictor.gender_classifier, "_model", object())
     r_ready = client.get("/readyz")
     assert r_ready.status_code == 200
-    assert r_ready.json() == {"ready": True, "models": {"language": "ready"}}
+    assert r_ready.json() == {
+        "ready": True,
+        "models": {"language": "ready", "gender": "ready"},
+    }
 
 
 def test_decode_timeout_returns_504_and_logs_reason(monkeypatch, caplog):
@@ -139,7 +155,7 @@ def test_stage_timings_and_privacy_safe_logging(monkeypatch, caplog):
     assert "Audio preprocessing completed" in log_text
     assert "decode_ms=" in log_text
     assert "preprocess_ms=" in log_text
-    assert "Language inference completed" in log_text
+    assert "Inference completed" in log_text
     assert "inference_ms=" in log_text
     assert "Request completed" in log_text
     assert "processing_ms=" in log_text
