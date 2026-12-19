@@ -17,8 +17,8 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 | Audio decoding & quality assessment (`app/audio.py`) | **Planned (Stub)** | `load_audio` currently raises `NotImplementedError`; `assess_quality` returns `"insufficient"` |
 | Primary feature: Language identification (`app/inference.py`) | **Planned (Stub)** | `Predictor.predict` currently returns `"unknown"` (`0.0` confidence) |
 | Secondary feature (bonus): Gender classification | **Planned (Not Implemented)** | Will extend `Predictor.predict` once primary language ID is complete |
-| Minimal frontend UI (record / upload) | **Planned (Not Implemented)** | No frontend files exist yet |
-| WebSocket streaming endpoint | **Planned (Not Implemented)** | Bonus feature for progressive chunk predictions |
+| Minimal frontend UI (record / upload) | **Implemented** | React + Vite dashboard in `frontend/` (drag-and-drop upload + microphone `MediaRecorder`) |
+| WebSocket streaming endpoint (`WS /ws/analyze`) | **Implemented** | `app/streaming.py` + `@app.websocket("/ws/analyze")` for progressive chunked inference |
 | Evaluation harness & dataset script | **Planned (Not Implemented)** | Bonus script for accuracy and confidence calibration |
 
 ---
@@ -249,10 +249,32 @@ curl http://localhost:8000/healthz
 
 ---
 
-## Planned Features (Not Yet Implemented)
+### Real-Time WebSocket Streaming (`WS /ws/analyze` — **Implemented**)
 
-### Real-Time WebSocket Streaming (**Planned — Bonus**)
-- **Planned Design:** A WebSocket endpoint (e.g., `WS /ws/analyze`) that accepts binary PCM/encoded audio chunks over a live connection, buffers a sliding audio window in memory, runs incremental quality checks and SpeechBrain inference as chunks accumulate, and emits progressive JSON attribute + confidence updates back to the caller/UI until the stream closes.
+Clients can stream audio chunks continuously over `WS /ws/analyze` without breaking `POST /analyze`. Each connection maintains an isolated in-memory `StreamingSession` (`app/streaming.py`) and offloads preprocessing and inference to FastAPI's threadpool.
+
+**Limits (configurable via env vars):** `WS_MAX_CHUNK_BYTES=1048576` (1 MiB per chunk), `WS_MAX_SESSION_BYTES=26214400` (25 MiB total), `WS_WINDOW_SECONDS=6.0`, `WS_MIN_ANALYZE_SECONDS=0.5`, `WS_INFER_STEP_SECONDS=1.0`.
+
+#### Client -> Server Messages
+1. **Optional configuration (`start`):**
+   ```json
+   { "type": "start", "contact_id": "<optional-uuid>", "format": "pcm_s16le|pcm_f32le|encoded", "sample_rate": 16000, "channels": 1 }
+   ```
+2. **Audio chunks (either binary frame OR JSON `audio_chunk`):**
+   - **Binary WebSocket frame:** raw `pcm_s16le`, `pcm_f32le`, or container-encoded (`WAV`/`WebM`/`OGG`) bytes (`<= WS_MAX_CHUNK_BYTES`).
+   - **JSON text frame:**
+     ```json
+     { "type": "audio_chunk", "data": "<base64-audio-bytes>", "seq": 1, "format": "pcm_s16le", "sample_rate": 16000, "channels": 1 }
+     ```
+3. **Control (`end` / `reset`):**
+   - `{ "type": "end" }` — runs final inference on buffered audio and returns a `"final"` event.
+   - `{ "type": "reset" }` — clears the connection's in-memory audio buffer.
+
+#### Server -> Client Events
+- **`connected`:** `{ "event": "connected", "contact_id": "...", "max_chunk_bytes": 1048576, "max_session_bytes": 26214400, "sample_rate": 16000 }`
+- **`status`:** `{ "event": "status", "status": "configured|buffering|reset", "contact_id": "...", "chunks_received": 1, "buffered_bytes": 6400, "buffered_duration_sec": 0.2 }`
+- **`partial` / `final`:** Same attribute contract as `AnalyzeResponse` (`contact_id`, `gender`, `age_bracket`, `language`, `processing_ms`, `audio_quality`) plus `event`, `chunks_received`, and `buffered_duration_sec`.
+- **`error`:** `{ "event": "error", "code": "invalid_json|invalid_message|unsupported_message_type|empty_chunk|chunk_too_large|session_limit_exceeded|invalid_pcm_chunk|decode_error|processing_timeout", "message": "...", "contact_id": "..." }`
 
 ### Evaluation Harness & Dataset Requirements (**Planned — Bonus**)
 - **Planned Design:** An offline evaluation script that runs the inference pipeline against labeled public speech datasets and reports classification accuracy, per-class metrics, latency distribution, and confidence calibration.

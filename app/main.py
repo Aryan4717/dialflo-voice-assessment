@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import logging
 import os
 import time
 from typing import Annotated
 import uuid
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,6 +47,15 @@ from app.models import (
     HealthResponse,
     LanguageAttribute,
     ReadinessResponse,
+)
+from app.streaming import (
+    StreamProtocolError,
+    StreamingSession,
+    WsAudioChunkMessage,
+    WsControlMessage,
+    WsStartMessage,
+    decode_base64_chunk,
+    parse_ws_control_payload,
 )
 
 INGEST_TIMEOUT_SECONDS = float(os.getenv("INGEST_TIMEOUT_SECONDS", "20.0"))
@@ -359,3 +369,157 @@ async def analyze(
         response.processing_ms,
     )
     return response
+
+
+@app.websocket("/ws/analyze")
+async def websocket_analyze(websocket: WebSocket) -> None:
+    """Stream continuous audio chunks over WebSocket with non-blocking inference."""
+    await websocket.accept()
+    session = StreamingSession()
+    logger.info("WebSocket connected contact_id=%s", session.contact_id)
+
+    await websocket.send_json(
+        {
+            "event": "connected",
+            "contact_id": session.contact_id,
+            "max_chunk_bytes": session.max_chunk_bytes,
+            "max_session_bytes": session.max_session_bytes,
+            "sample_rate": session.sample_rate,
+        }
+    )
+
+    try:
+        while True:
+            message = await websocket.receive()
+            msg_type = message.get("type")
+            if msg_type == "websocket.disconnect":
+                break
+
+            try:
+                if message.get("text") is not None:
+                    try:
+                        payload = json.loads(message["text"])
+                    except json.JSONDecodeError as exc:
+                        raise StreamProtocolError("invalid_json", "Text frame must contain valid JSON") from exc
+
+                    parsed = parse_ws_control_payload(payload)
+
+                    if isinstance(parsed, WsStartMessage):
+                        session.configure(parsed)
+                        await websocket.send_json(
+                            {
+                                "event": "status",
+                                "status": "configured",
+                                "contact_id": session.contact_id,
+                                "format": session.audio_format,
+                                "sample_rate": session.sample_rate,
+                                "channels": session.channels,
+                            }
+                        )
+                    elif isinstance(parsed, WsControlMessage):
+                        if parsed.type == "reset":
+                            session.reset_buffers()
+                            await websocket.send_json(
+                                {
+                                    "event": "status",
+                                    "status": "reset",
+                                    "contact_id": session.contact_id,
+                                    "chunks_received": 0,
+                                    "buffered_bytes": 0,
+                                    "buffered_duration_sec": 0.0,
+                                }
+                            )
+                        else:  # "end"
+                            final_event = await asyncio.wait_for(
+                                run_in_threadpool(session.analyze_buffered, predictor, final=True),
+                                timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
+                            )
+                            await websocket.send_json(final_event)
+                    elif isinstance(parsed, WsAudioChunkMessage):
+                        raw = decode_base64_chunk(parsed.data, max_chunk_bytes=session.max_chunk_bytes)
+                        session.append_chunk(
+                            raw,
+                            chunk_format=parsed.format,
+                            sample_rate=parsed.sample_rate,
+                            channels=parsed.channels,
+                        )
+                        if session.should_run_progressive_inference():
+                            partial_event = await asyncio.wait_for(
+                                run_in_threadpool(session.analyze_buffered, predictor, final=False),
+                                timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
+                            )
+                            await websocket.send_json(partial_event)
+                        else:
+                            await websocket.send_json(
+                                {
+                                    "event": "status",
+                                    "status": "buffering",
+                                    "contact_id": session.contact_id,
+                                    "chunks_received": session.chunks_received,
+                                    "buffered_bytes": session.total_bytes_received,
+                                    "buffered_duration_sec": round(session.buffered_duration_sec, 3),
+                                }
+                            )
+
+                elif message.get("bytes") is not None:
+                    raw = message["bytes"]
+                    session.append_chunk(raw)
+                    if session.should_run_progressive_inference():
+                        partial_event = await asyncio.wait_for(
+                            run_in_threadpool(session.analyze_buffered, predictor, final=False),
+                            timeout=INGEST_TIMEOUT_SECONDS + INFERENCE_TIMEOUT_SECONDS,
+                        )
+                        await websocket.send_json(partial_event)
+                    else:
+                        await websocket.send_json(
+                            {
+                                "event": "status",
+                                "status": "buffering",
+                                "contact_id": session.contact_id,
+                                "chunks_received": session.chunks_received,
+                                "buffered_bytes": session.total_bytes_received,
+                                "buffered_duration_sec": round(session.buffered_duration_sec, 3),
+                            }
+                        )
+                else:
+                    raise StreamProtocolError("invalid_message_type", "Unsupported WebSocket frame type")
+
+            except StreamProtocolError as exc:
+                logger.warning(
+                    "WebSocket protocol error contact_id=%s code=%s",
+                    session.contact_id,
+                    exc.code,
+                )
+                await websocket.send_json(
+                    {
+                        "event": "error",
+                        "code": exc.code,
+                        "message": exc.message,
+                        "contact_id": session.contact_id,
+                    }
+                )
+            except TimeoutError:
+                logger.error("WebSocket inference timeout contact_id=%s", session.contact_id)
+                await websocket.send_json(
+                    {
+                        "event": "error",
+                        "code": "processing_timeout",
+                        "message": "Streaming audio processing timed out",
+                        "contact_id": session.contact_id,
+                    }
+                )
+            except Exception:
+                logger.exception("WebSocket processing error contact_id=%s", session.contact_id)
+                await websocket.send_json(
+                    {
+                        "event": "error",
+                        "code": "internal_error",
+                        "message": "Unable to process audio chunk",
+                        "contact_id": session.contact_id,
+                    }
+                )
+    except WebSocketDisconnect:
+        logger.info("WebSocket disconnected contact_id=%s", session.contact_id)
+    finally:
+        session.clear()
+        logger.info("WebSocket session cleaned up contact_id=%s", session.contact_id)
