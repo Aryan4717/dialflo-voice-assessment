@@ -1,6 +1,7 @@
 """Inference coordinator for caller attribute predictions."""
 from __future__ import annotations
 
+import logging
 import math
 import re
 
@@ -8,18 +9,22 @@ import numpy as np
 
 from app.audio import AudioData
 from app.language import LanguageIdentifier
-from app.models import Attribute
+from app.models import AgeBracketAttribute, Attribute, GenderAttribute, LanguageAttribute
+
+logger = logging.getLogger(__name__)
 
 _VALID_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 
 
-def _validate_language_attribute(prediction: str, confidence: float) -> Attribute:
+def _validate_language_attribute(prediction: str, confidence: float) -> LanguageAttribute:
     """Ensure API response always holds canonical `'unknown'` or valid ISO code + finite score."""
-    if not prediction or prediction == "unknown" or not _VALID_LANG_RE.match(prediction):
-        return Attribute(prediction="unknown", confidence=0.0)
-    if not math.isfinite(confidence) or confidence <= 0.0:
-        return Attribute(prediction="unknown", confidence=0.0)
-    return Attribute(
+    if not isinstance(prediction, str) or not prediction or prediction == "unknown" or not _VALID_LANG_RE.match(prediction):
+        return LanguageAttribute(prediction="unknown", confidence=0.0)
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        return LanguageAttribute(prediction="unknown", confidence=0.0)
+    if not math.isfinite(float(confidence)) or float(confidence) <= 0.0:
+        return LanguageAttribute(prediction="unknown", confidence=0.0)
+    return LanguageAttribute(
         prediction=prediction,
         confidence=round(min(1.0, float(confidence)), 4),
     )
@@ -37,24 +42,25 @@ class Predictor:
 
     def predict(self, wave: np.ndarray, sr: int) -> dict[str, Attribute]:
         """Return validated predictions for 'gender', 'age_bracket', and 'language'."""
-        lang_pred = self.language_identifier.predict(wave, sr)
+        try:
+            lang_pred = self.language_identifier.predict(wave, sr)
+            language_attr = _validate_language_attribute(lang_pred.language, lang_pred.confidence)
+        except Exception:
+            logger.exception("Unexpected error during predictor.predict")
+            language_attr = LanguageAttribute()
+
         return {
-            "gender": Attribute(),
-            "age_bracket": Attribute(),
-            "language": _validate_language_attribute(lang_pred.language, lang_pred.confidence),
+            "gender": GenderAttribute(),
+            "age_bracket": AgeBracketAttribute(),
+            "language": language_attr,
         }
 
     def predict_audio(self, audio_data: AudioData) -> dict[str, Attribute]:
         """Run inference directly on standardized `AudioData` from the audio pipeline."""
         if audio_data.quality == "insufficient":
             return {
-                "gender": Attribute(),
-                "age_bracket": Attribute(),
-                "language": Attribute(),
+                "gender": GenderAttribute(),
+                "age_bracket": AgeBracketAttribute(),
+                "language": LanguageAttribute(),
             }
-        lang_pred = self.language_identifier.predict_audio(audio_data)
-        return {
-            "gender": Attribute(),
-            "age_bracket": Attribute(),
-            "language": _validate_language_attribute(lang_pred.language, lang_pred.confidence),
-        }
+        return self.predict(audio_data.waveform, audio_data.sample_rate)

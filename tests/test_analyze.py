@@ -29,7 +29,7 @@ from app.audio import (
 import app.audio as audio_module
 import app.main as main_module
 from app.main import app
-from app.models import Attribute
+from app.models import AgeBracketAttribute, Attribute, GenderAttribute, LanguageAttribute
 from app.quality import QualityThresholds, assess_quality_report
 
 client = TestClient(app)
@@ -42,9 +42,9 @@ def _mock_predictor_for_ingestion_tests(monkeypatch):
         main_module.predictor,
         "predict_audio",
         lambda audio_data: {
-            "gender": Attribute(),
-            "age_bracket": Attribute(),
-            "language": Attribute(prediction="en", confidence=0.9),
+            "gender": GenderAttribute(),
+            "age_bracket": AgeBracketAttribute(),
+            "language": LanguageAttribute(prediction="en", confidence=0.9),
         },
     )
 
@@ -551,9 +551,9 @@ def test_analyze_offloads_inference_off_event_loop_thread(monkeypatch):
     def _spy_predict_audio(audio_data):
         worker_threads.append(threading.get_ident())
         return {
-            "gender": Attribute(),
-            "age_bracket": Attribute(),
-            "language": Attribute(prediction="en", confidence=0.87),
+            "gender": GenderAttribute(),
+            "age_bracket": AgeBracketAttribute(),
+            "language": LanguageAttribute(prediction="en", confidence=0.87),
         }
 
     monkeypatch.setattr(main_module.predictor, "predict_audio", _spy_predict_audio)
