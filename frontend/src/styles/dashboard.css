@@ -622,6 +622,133 @@ button {
   color: var(--color-neutral-mid);
 }
 
+/* Segmented Input Mode Switch */
+.mode-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  margin-bottom: 16px;
+}
+
+.mode-tab {
+  border: 0;
+  background: transparent;
+  color: var(--color-neutral-mid);
+  padding: 9px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.mode-tab--active {
+  background: var(--color-obsidian);
+  color: #ffffff;
+}
+
+.mode-tab:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Microphone Recorder */
+.recorder-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recorder-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.recorder-status-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rec-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-danger);
+  animation: orbPulse 1s ease-in-out infinite;
+}
+
+.recorder-timer {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--color-obsidian);
+}
+
+.recorder-hint {
+  font-size: 0.76rem;
+  color: var(--color-neutral-mid);
+}
+
+.recorder-controls {
+  display: flex;
+  justify-content: center;
+}
+
+.btn-blaze {
+  background: var(--color-blaze);
+  color: #ffffff;
+  width: 100%;
+  padding: 12px 20px;
+}
+
+.btn-blaze:hover:not(:disabled) {
+  background: var(--color-blaze-hover);
+}
+
+.btn-danger {
+  background: var(--color-danger);
+  color: #ffffff;
+  width: 100%;
+  padding: 12px 20px;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #911b12;
+}
+
+.recorded-preview-card {
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.audio-preview-player {
+  width: 100%;
+  height: 38px;
+}
+
+.recorder-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* Results Section */
 .results-stack {
   display: flex;

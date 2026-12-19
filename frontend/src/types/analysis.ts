@@ -28,4 +28,13 @@ export interface SelectedAudioMeta {
 
 export type AnalysisStatus = "idle" | "selected" | "loading" | "success" | "error";
 
+export type InputMode = "upload" | "record";
+
+export type RecordingStatus =
+  | "idle"
+  | "requesting"
+  | "recording"
+  | "recorded"
+  | "error";
+
 export type NavSection = "analyze" | "architecture";

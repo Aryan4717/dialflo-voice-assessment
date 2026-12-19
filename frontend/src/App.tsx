@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 
 import { AudioDropzone } from "./components/AudioDropzone";
+import { AudioRecorder } from "./components/AudioRecorder";
 import { PipelineOverview } from "./components/PipelineOverview";
 import { ResultsPanel } from "./components/ResultsPanel";
 import { Sidebar } from "./components/Sidebar";
 import { VoiceOrbStage } from "./components/VoiceOrbStage";
 import { probeAudioDuration, validateAudioFile } from "./config/audio";
+import { useAudioRecorder } from "./hooks/useAudioRecorder";
 import { analyzeAudio, ApiRequestError, checkBackendStatus } from "./services/analyzeApi";
 import type {
   AnalysisStatus,
   AnalyzeResponse,
+  InputMode,
   NavSection,
   SelectedAudioMeta,
 } from "./types/analysis";
@@ -17,6 +20,7 @@ import type {
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("analyze");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [inputMode, setInputMode] = useState<InputMode>("upload");
 
   const [selectedFile, setSelectedFile] = useState<SelectedAudioMeta | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -26,6 +30,17 @@ export function App() {
 
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [modelReady, setModelReady] = useState(false);
+
+  const {
+    recordingStatus,
+    durationSec: recordingDurationSec,
+    recordedFile,
+    previewUrl,
+    recorderError,
+    startRecording,
+    stopRecording,
+    discardRecording,
+  } = useAudioRecorder();
 
   const selectionSeqRef = useRef(0);
   const requestAbortRef = useRef<AbortController | null>(null);
@@ -43,6 +58,40 @@ export function App() {
       requestAbortRef.current?.abort();
     };
   }, []);
+
+  const submitAudioFile = async (file: File) => {
+    if (status === "loading") {
+      return;
+    }
+
+    requestAbortRef.current?.abort();
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
+
+    setStatus("loading");
+    setErrorMessage(null);
+
+    try {
+      const response = await analyzeAudio(file, controller.signal);
+      if (controller.signal.aborted) return;
+      setResult(response);
+      setStatus("success");
+      setBackendOnline(true);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const message =
+        err instanceof ApiRequestError
+          ? err.message
+          : "Unexpected error occurred while analyzing the audio recording.";
+      setErrorMessage(message);
+      setResult(null);
+      setStatus("error");
+    } finally {
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
+    }
+  };
 
   const handleSelectFile = (file: File) => {
     if (status === "loading") return;
@@ -84,39 +133,61 @@ export function App() {
     setStatus("idle");
   };
 
-  const handleAnalyze = async () => {
-    if (status === "loading" || !selectedFile || validationError) {
+  const handleModeSwitch = (nextMode: InputMode) => {
+    if (
+      nextMode === inputMode ||
+      status === "loading" ||
+      recordingStatus === "recording" ||
+      recordingStatus === "requesting"
+    ) {
       return;
     }
-
-    requestAbortRef.current?.abort();
-    const controller = new AbortController();
-    requestAbortRef.current = controller;
-
-    setStatus("loading");
+    setInputMode(nextMode);
+    setResult(null);
     setErrorMessage(null);
-
-    try {
-      const response = await analyzeAudio(selectedFile.file, controller.signal);
-      if (controller.signal.aborted) return;
-      setResult(response);
-      setStatus("success");
-      setBackendOnline(true);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      const message =
-        err instanceof ApiRequestError
-          ? err.message
-          : "Unexpected error occurred while analyzing the audio recording.";
-      setErrorMessage(message);
-      setResult(null);
-      setStatus("error");
-    } finally {
-      if (requestAbortRef.current === controller) {
-        requestAbortRef.current = null;
-      }
+    if (nextMode === "upload") {
+      setStatus(selectedFile && !validationError ? "selected" : "idle");
+    } else {
+      setStatus(recordedFile && !recorderError ? "selected" : "idle");
     }
   };
+
+  const handleStartRecording = () => {
+    if (status === "loading") return;
+    setResult(null);
+    setErrorMessage(null);
+    setStatus("idle");
+    void startRecording();
+  };
+
+  const handleDiscardRecording = () => {
+    if (status === "loading") return;
+    discardRecording();
+    setResult(null);
+    setErrorMessage(null);
+    setStatus("idle");
+  };
+
+  const handleRecordAgain = () => {
+    if (status === "loading") return;
+    discardRecording();
+    setResult(null);
+    setErrorMessage(null);
+    setStatus("idle");
+    void startRecording();
+  };
+
+  const activeFileForRetry =
+    inputMode === "upload"
+      ? selectedFile && !validationError
+        ? selectedFile.file
+        : null
+      : recordedFile && !recorderError
+        ? recordedFile
+        : null;
+
+  const isModeSwitchLocked =
+    status === "loading" || recordingStatus === "recording" || recordingStatus === "requesting";
 
   return (
     <div className="app-shell">
@@ -154,7 +225,7 @@ export function App() {
               </h1>
               <p className="page-description">
                 {activeSection === "analyze"
-                  ? "Upload a voice recording to assess signal usability and infer spoken language using our SpeechBrain VoxLingua107 pipeline."
+                  ? "Upload a voice recording or capture live microphone audio to assess signal quality and infer spoken language."
                   : "End-to-end audio ingestion, signal quality gating, and ephemeral in-memory execution details."}
               </p>
             </div>
@@ -167,28 +238,78 @@ export function App() {
               <div className="card-header">
                 <div>
                   <h2 className="card-title">Voice Input</h2>
-                  <p className="card-subtitle">Select or drop an audio clip for analysis</p>
+                  <p className="card-subtitle">Upload an audio clip or record from your microphone</p>
                 </div>
                 <span className="pill-badge pill-badge--neutral">16 kHz Mono Target</span>
               </div>
 
-              <VoiceOrbStage status={status} />
+              <div className="mode-switch" role="tablist" aria-label="Audio input mode">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inputMode === "upload"}
+                  className={`mode-tab ${inputMode === "upload" ? "mode-tab--active" : ""}`}
+                  onClick={() => handleModeSwitch("upload")}
+                  disabled={isModeSwitchLocked}
+                >
+                  Upload File
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inputMode === "record"}
+                  className={`mode-tab ${inputMode === "record" ? "mode-tab--active" : ""}`}
+                  onClick={() => handleModeSwitch("record")}
+                  disabled={isModeSwitchLocked}
+                >
+                  Record Mic
+                </button>
+              </div>
 
-              <AudioDropzone
-                selectedFile={selectedFile}
-                validationError={validationError}
-                isLoading={status === "loading"}
-                onSelectFile={handleSelectFile}
-                onClearFile={handleClearFile}
-                onAnalyze={() => void handleAnalyze()}
+              <VoiceOrbStage
+                status={status}
+                recordingStatus={inputMode === "record" ? recordingStatus : "idle"}
               />
+
+              {inputMode === "upload" ? (
+                <AudioDropzone
+                  selectedFile={selectedFile}
+                  validationError={validationError}
+                  isLoading={status === "loading"}
+                  onSelectFile={handleSelectFile}
+                  onClearFile={handleClearFile}
+                  onAnalyze={() => {
+                    if (selectedFile && !validationError) {
+                      void submitAudioFile(selectedFile.file);
+                    }
+                  }}
+                />
+              ) : (
+                <AudioRecorder
+                  recordingStatus={recordingStatus}
+                  durationSec={recordingDurationSec}
+                  recordedFile={recordedFile}
+                  previewUrl={previewUrl}
+                  recorderError={recorderError}
+                  isAnalyzing={status === "loading"}
+                  onStartRecording={handleStartRecording}
+                  onStopRecording={stopRecording}
+                  onDiscardRecording={handleDiscardRecording}
+                  onRecordAgain={handleRecordAgain}
+                  onAnalyzeRecording={() => {
+                    if (recordedFile && !recorderError) {
+                      void submitAudioFile(recordedFile);
+                    }
+                  }}
+                />
+              )}
             </section>
 
             <ResultsPanel
               status={status}
               result={result}
               errorMessage={errorMessage}
-              onRetry={selectedFile && !validationError ? () => void handleAnalyze() : undefined}
+              onRetry={activeFileForRetry ? () => void submitAudioFile(activeFileForRetry) : undefined}
             />
           </div>
         ) : (

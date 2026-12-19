@@ -1,13 +1,14 @@
-import type { AnalysisStatus } from "../types/analysis";
+import type { AnalysisStatus, RecordingStatus } from "../types/analysis";
 
 interface VoiceOrbStageProps {
   status: AnalysisStatus;
+  recordingStatus?: RecordingStatus;
 }
 
 const STATUS_COPY: Record<AnalysisStatus, { title: string; subtitle: string }> = {
   idle: {
     title: "Ready for voice input",
-    subtitle: "Drop or select a caller recording to detect audio quality and spoken language.",
+    subtitle: "Upload a recording or record from your microphone to infer caller attributes.",
   },
   selected: {
     title: "Recording staged in memory",
@@ -23,25 +24,32 @@ const STATUS_COPY: Record<AnalysisStatus, { title: string; subtitle: string }> =
   },
   error: {
     title: "Unable to analyze audio",
-    subtitle: "Review the message below and select or upload another recording.",
+    subtitle: "Review the message below and try another recording.",
   },
 };
 
-export function VoiceOrbStage({ status }: VoiceOrbStageProps) {
-  const copy = STATUS_COPY[status];
-  const orbModifier =
-    status === "loading"
-      ? "voice-orb--loading"
-      : status === "error"
-        ? "voice-orb--error"
-        : status === "success"
-          ? "voice-orb--success"
-          : "";
+export function VoiceOrbStage({ status, recordingStatus = "idle" }: VoiceOrbStageProps) {
+  const isLiveRecording = recordingStatus === "recording";
+  const copy = isLiveRecording
+    ? {
+        title: "Listening via microphone...",
+        subtitle: "Speak clearly; click Stop Recording when finished to preview and submit.",
+      }
+    : STATUS_COPY[status];
+
+  const isActivePulse = status === "loading" || isLiveRecording;
+  const orbModifier = isActivePulse
+    ? "voice-orb--loading"
+    : status === "error" || recordingStatus === "error"
+      ? "voice-orb--error"
+      : status === "success"
+        ? "voice-orb--success"
+        : "";
 
   return (
     <div className="orb-stage" aria-live="polite">
       <div className="voice-orb-wrap" aria-hidden="true">
-        <div className={`voice-orb-ring ${status === "loading" ? "voice-orb-ring--loading" : ""}`} />
+        <div className={`voice-orb-ring ${isActivePulse ? "voice-orb-ring--loading" : ""}`} />
         <div className={`voice-orb ${orbModifier}`} />
       </div>
       <p className="orb-caption">{copy.title}</p>
