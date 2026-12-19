@@ -10,9 +10,16 @@ interface ResultsPanelProps {
   result: AnalyzeResponse | null;
   errorMessage: string | null;
   onRetry?: () => void;
+  onReset?: () => void;
 }
 
-export function ResultsPanel({ status, result, errorMessage, onRetry }: ResultsPanelProps) {
+export function ResultsPanel({
+  status,
+  result,
+  errorMessage,
+  onRetry,
+  onReset,
+}: ResultsPanelProps) {
   if (status === "loading") {
     return (
       <section className="card" aria-label="Analysis results">
@@ -52,13 +59,18 @@ export function ResultsPanel({ status, result, errorMessage, onRetry }: ResultsP
           {errorMessage}
         </div>
 
-        {onRetry && (
-          <div style={{ marginTop: "14px" }}>
+        <div className="results-actions">
+          {onRetry && (
             <button type="button" className="btn btn-secondary" onClick={onRetry}>
               Retry Analysis
             </button>
-          </div>
-        )}
+          )}
+          {onReset && (
+            <button type="button" className="btn btn-ghost" onClick={onReset}>
+              Analyze Another Recording
+            </button>
+          )}
+        </div>
       </section>
     );
   }
@@ -71,9 +83,9 @@ export function ResultsPanel({ status, result, errorMessage, onRetry }: ResultsP
           ? "pill-badge--degraded"
           : "pill-badge--insufficient";
 
-    const langIsUnknown = result.language.prediction.toLowerCase() === "unknown";
-    const genderIsUnknown = result.gender.prediction.toLowerCase() === "unknown";
-    const ageIsUnknown = result.age_bracket.prediction.toLowerCase() === "unknown";
+    const langIsUnknown = result.language.prediction.trim().toLowerCase() === "unknown";
+    const genderIsUnknown = result.gender.prediction.trim().toLowerCase() === "unknown";
+    const ageIsUnknown = result.age_bracket.prediction.trim().toLowerCase() === "unknown";
 
     return (
       <section className="card" aria-label="Analysis results">
@@ -105,88 +117,136 @@ export function ResultsPanel({ status, result, errorMessage, onRetry }: ResultsP
             </div>
           </div>
 
-          <article className="attribute-card attribute-card--primary">
+          <article
+            className={`attribute-card ${
+              langIsUnknown ? "attribute-card--unknown" : "attribute-card--primary"
+            }`}
+            aria-label="Spoken language result"
+          >
             <div className="attribute-header">
               <p className="attribute-label">Spoken Language</p>
-              <span className="pill-badge pill-badge--peach">
-                {langIsUnknown ? "unknown" : `ISO: ${result.language.prediction}`}
+              <span className={`pill-badge ${langIsUnknown ? "pill-badge--neutral" : "pill-badge--peach"}`}>
+                {langIsUnknown ? "Not Classified" : `ISO: ${result.language.prediction}`}
               </span>
             </div>
-            <div className="attribute-value-row">
-              <p className="attribute-value">{formatLanguageLabel(result.language.prediction)}</p>
-              <p className="attribute-confidence">
-                {formatConfidencePercent(result.language.confidence)}
-              </p>
-            </div>
-            <div className="confidence-track" aria-hidden="true">
-              <div
-                className="confidence-fill"
-                style={{ width: `${Math.min(100, Math.max(0, result.language.confidence * 100))}%` }}
-              />
-            </div>
-            <p className="attribute-footnote">
-              {langIsUnknown
-                ? "Returned unknown when audio is unusable, confidence is below threshold, or language is ambiguous."
-                : "Uncalibrated softmax posterior score from SpeechBrain VoxLingua107."}
-            </p>
+
+            {langIsUnknown ? (
+              <>
+                <div className="attribute-value-row">
+                  <p className="attribute-value attribute-value--muted">
+                    Unknown (Not Identified)
+                  </p>
+                  <p className="attribute-confidence attribute-confidence--muted">
+                    No confident match
+                  </p>
+                </div>
+                <p className="attribute-footnote">
+                  {result.audio_quality === "insufficient"
+                    ? "Inference was skipped because audio quality was insufficient."
+                    : "Model confidence fell below threshold, or the spoken language was ambiguous or unsupported."}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="attribute-value-row">
+                  <p className="attribute-value">{formatLanguageLabel(result.language.prediction)}</p>
+                  <p className="attribute-confidence">
+                    {formatConfidencePercent(result.language.confidence)}
+                  </p>
+                </div>
+                <div className="confidence-track" aria-hidden="true">
+                  <div
+                    className="confidence-fill"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, result.language.confidence * 100))}%`,
+                    }}
+                  />
+                </div>
+                <p className="attribute-footnote">
+                  Uncalibrated softmax posterior score from SpeechBrain VoxLingua107.
+                </p>
+              </>
+            )}
           </article>
 
-          <article className="attribute-card">
+          <article
+            className={`attribute-card ${genderIsUnknown ? "attribute-card--unknown" : ""}`}
+            aria-label="Speaker gender result"
+          >
             <div className="attribute-header">
               <p className="attribute-label">Speaker Gender</p>
-              <span className="pill-badge pill-badge--indigo">
-                {genderIsUnknown ? "unknown" : result.gender.prediction}
+              <span className={`pill-badge ${genderIsUnknown ? "pill-badge--neutral" : "pill-badge--indigo"}`}>
+                {genderIsUnknown ? "Unavailable" : "Classified"}
               </span>
             </div>
-            <div className="attribute-value-row">
-              <p className="attribute-value">{formatAttributeLabel(result.gender.prediction)}</p>
-              <p className="attribute-confidence">
-                {formatConfidencePercent(result.gender.confidence)}
-              </p>
-            </div>
-            <div className="confidence-track" aria-hidden="true">
-              <div
-                className="confidence-fill confidence-fill--secondary"
-                style={{ width: `${Math.min(100, Math.max(0, result.gender.confidence * 100))}%` }}
-              />
-            </div>
-            {genderIsUnknown && (
-              <p className="attribute-footnote">
-                Not yet enabled on the backend; returns contract default &ldquo;unknown&rdquo;.
-              </p>
+
+            {genderIsUnknown ? (
+              <>
+                <div className="attribute-value-row">
+                  <p className="attribute-value attribute-value--muted">Unknown</p>
+                  <p className="attribute-confidence attribute-confidence--muted">
+                    Not available
+                  </p>
+                </div>
+                <p className="attribute-footnote">
+                  Gender classification is not active or returned unknown for this recording.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="attribute-value-row">
+                  <p className="attribute-value">{formatAttributeLabel(result.gender.prediction)}</p>
+                  <p className="attribute-confidence">
+                    {formatConfidencePercent(result.gender.confidence)}
+                  </p>
+                </div>
+                <div className="confidence-track" aria-hidden="true">
+                  <div
+                    className="confidence-fill confidence-fill--secondary"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, result.gender.confidence * 100))}%`,
+                    }}
+                  />
+                </div>
+              </>
             )}
           </article>
 
-          <article className="attribute-card">
-            <div className="attribute-header">
-              <p className="attribute-label">Age Bracket</p>
-              <span className="pill-badge pill-badge--neutral">
-                {ageIsUnknown ? "unknown" : result.age_bracket.prediction}
-              </span>
-            </div>
-            <div className="attribute-value-row">
-              <p className="attribute-value">{formatAttributeLabel(result.age_bracket.prediction)}</p>
-              <p className="attribute-confidence">
-                {formatConfidencePercent(result.age_bracket.confidence)}
-              </p>
-            </div>
-            <div className="confidence-track" aria-hidden="true">
-              <div
-                className="confidence-fill confidence-fill--secondary"
-                style={{ width: `${Math.min(100, Math.max(0, result.age_bracket.confidence * 100))}%` }}
-              />
-            </div>
-            {ageIsUnknown && (
-              <p className="attribute-footnote">
-                Not active in this service; returns contract default &ldquo;unknown&rdquo;.
-              </p>
-            )}
-          </article>
+          {!ageIsUnknown && (
+            <article className="attribute-card" aria-label="Age bracket result">
+              <div className="attribute-header">
+                <p className="attribute-label">Age Bracket</p>
+                <span className="pill-badge pill-badge--indigo">Classified</span>
+              </div>
+              <div className="attribute-value-row">
+                <p className="attribute-value">{formatAttributeLabel(result.age_bracket.prediction)}</p>
+                <p className="attribute-confidence">
+                  {formatConfidencePercent(result.age_bracket.confidence)}
+                </p>
+              </div>
+              <div className="confidence-track" aria-hidden="true">
+                <div
+                  className="confidence-fill confidence-fill--secondary"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, result.age_bracket.confidence * 100))}%`,
+                  }}
+                />
+              </div>
+            </article>
+          )}
 
           <div className="contact-id-footer">
             <span>Contact ID</span>
             <code className="contact-id-code">{result.contact_id}</code>
           </div>
+
+          {onReset && (
+            <div className="results-actions">
+              <button type="button" className="btn btn-secondary" onClick={onReset}>
+                Analyze Another Recording
+              </button>
+            </div>
+          )}
         </div>
       </section>
     );
@@ -205,7 +265,7 @@ export function ResultsPanel({ status, result, errorMessage, onRetry }: ResultsP
       <div className="empty-state">
         <p className="empty-state-title">No analysis results yet</p>
         <p className="empty-state-copy">
-          Select an audio clip on the left and run analysis to inspect spoken language, confidence score, audio quality, and backend processing latency.
+          Select an audio clip or record from your microphone on the left to inspect spoken language, confidence score, audio quality, and processing time.
         </p>
       </div>
     </section>

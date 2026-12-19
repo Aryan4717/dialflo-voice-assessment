@@ -178,4 +178,54 @@ describe("Atrium Voice Attribute Dashboard", () => {
     expect(screen.getByText(/FFmpeg Standardization/i)).toBeInTheDocument();
     expect(screen.getByText(/Privacy Guarantee/i)).toBeInTheDocument();
   });
+
+  it("handles unknown language predictions distinctly, shows gender when available, and supports Analyze Another Recording", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/readyz")) {
+        return new Response(JSON.stringify({ ready: true, models: { language: "ready" } }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/analyze")) {
+        return new Response(
+          JSON.stringify({
+            contact_id: "11111111-2222-4333-8444-555555555555",
+            gender: { prediction: "female", confidence: 0.892 },
+            age_bracket: { prediction: "unknown", confidence: 0.0 },
+            language: { prediction: "unknown", confidence: 0.0 },
+            processing_ms: 84,
+            audio_quality: "insufficient",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const input = screen.getByLabelText(/Select audio file/i);
+    await userEvent.upload(input, new File([new Uint8Array(1024)], "quiet.wav", { type: "audio/wav" }));
+    await userEvent.click(screen.getByRole("button", { name: /Analyze Recording/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Unknown \(Not Identified\)/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText("Not Classified")).toBeInTheDocument();
+    expect(screen.getByText(/No confident match/i)).toBeInTheDocument();
+    expect(screen.getByText(/Quality: insufficient/i)).toBeInTheDocument();
+    expect(screen.getByText("Female")).toBeInTheDocument();
+    expect(screen.getByText("89.2%")).toBeInTheDocument();
+    expect(screen.getByText("84 ms")).toBeInTheDocument();
+    expect(screen.getByText("11111111-2222-4333-8444-555555555555")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /Analyze Another Recording/i }));
+    expect(screen.getByText(/No analysis results yet/i)).toBeInTheDocument();
+    expect(screen.queryByText("quiet.wav")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Analyze Recording/i })).toBeDisabled();
+  });
 });

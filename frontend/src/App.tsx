@@ -177,6 +177,17 @@ export function App() {
     void startRecording();
   };
 
+  const handleResetAnalysis = () => {
+    if (status === "loading") return;
+    selectionSeqRef.current += 1;
+    setSelectedFile(null);
+    setValidationError(null);
+    discardRecording();
+    setResult(null);
+    setErrorMessage(null);
+    setStatus("idle");
+  };
+
   const activeFileForRetry =
     inputMode === "upload"
       ? selectedFile && !validationError
@@ -310,6 +321,7 @@ export function App() {
               result={result}
               errorMessage={errorMessage}
               onRetry={activeFileForRetry ? () => void submitAudioFile(activeFileForRetry) : undefined}
+              onReset={handleResetAnalysis}
             />
           </div>
         ) : (

@@ -852,6 +852,29 @@ button {
   background: linear-gradient(180deg, #ffffff 0%, #fdf9f7 100%);
 }
 
+.attribute-card--unknown {
+  border-style: dashed;
+  background: var(--color-surface-subtle);
+}
+
+.attribute-value--muted {
+  font-size: 1.04rem;
+  color: var(--color-neutral-mid);
+}
+
+.attribute-confidence--muted {
+  font-size: 0.82rem;
+  color: var(--color-neutral-mid);
+}
+
+.results-actions {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .attribute-header {
   display: flex;
   align-items: center;
