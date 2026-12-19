@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 
 import numpy as np
 from scipy import signal
@@ -64,6 +65,10 @@ class InvalidWaveformError(AudioValidationError):
     """Raised when a waveform array has invalid shape, dtype, sample rate, or non-finite values."""
 
 
+class AudioTimeoutError(AudioValidationError):
+    """Raised when audio decoding exceeds the configured processing timeout."""
+
+
 @dataclass(frozen=True, slots=True)
 class AudioData:
     """Standardized 16 kHz mono float32 waveform and acoustic metadata."""
@@ -77,6 +82,8 @@ class AudioData:
     rms: float = 0.0
     peak: float = 0.0
     quality_report: QualityReport | None = None
+    decode_ms: int = 0
+    preprocess_ms: int = 0
 
 
 def _has_known_non_audio_magic(raw: bytes) -> bool:
@@ -296,7 +303,7 @@ def load_audio(
         if result.returncode != 0 and _is_mp4_or_m4a(raw):
             result = _decode_via_temp_file(raw, target_sr=target_sr)
     except subprocess.TimeoutExpired as exc:
-        raise CorruptedAudioError("Audio decoding timed out") from exc
+        raise AudioTimeoutError("Audio decoding timed out") from exc
 
     if result.returncode != 0:
         err_msg = result.stderr.decode("utf-8", errors="replace").strip()
@@ -328,6 +335,7 @@ def preprocess_waveform(
 
     Reusable for WebSocket PCM streams or unit-level callers without re-decoding.
     """
+    t0 = time.perf_counter()
     standardized, sr = normalize_waveform(
         wave,
         orig_sr=orig_sr,
@@ -335,6 +343,7 @@ def preprocess_waveform(
         channel_axis=channel_axis,
     )
     report = assess_quality_report(standardized, sr, thresholds=thresholds)
+    preprocess_ms = int((time.perf_counter() - t0) * 1000)
     return AudioData(
         waveform=standardized,
         sample_rate=sr,
@@ -345,6 +354,8 @@ def preprocess_waveform(
         rms=report.rms,
         peak=report.peak,
         quality_report=report,
+        decode_ms=0,
+        preprocess_ms=preprocess_ms,
     )
 
 
@@ -355,8 +366,14 @@ def ingest_audio(
     thresholds: QualityThresholds | None = None,
 ) -> AudioData:
     """Reusable pipeline: decode, standardize to 16 kHz mono float32, and assess quality."""
+    t_decode = time.perf_counter()
     waveform, sr = load_audio(raw, target_sr=target_sr, max_bytes=max_bytes)
+    decode_ms = int((time.perf_counter() - t_decode) * 1000)
+
+    t_prep = time.perf_counter()
     report = assess_quality_report(waveform, sr, thresholds=thresholds)
+    preprocess_ms = int((time.perf_counter() - t_prep) * 1000)
+
     return AudioData(
         waveform=waveform,
         sample_rate=sr,
@@ -367,4 +384,6 @@ def ingest_audio(
         rms=report.rms,
         peak=report.peak,
         quality_report=report,
+        decode_ms=decode_ms,
+        preprocess_ms=preprocess_ms,
     )

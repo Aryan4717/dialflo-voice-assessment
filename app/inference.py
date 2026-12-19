@@ -36,6 +36,11 @@ class Predictor:
     def __init__(self, language_identifier: LanguageIdentifier | None = None) -> None:
         self.language_identifier = language_identifier or LanguageIdentifier()
 
+    @property
+    def is_ready(self) -> bool:
+        """Return True when required attribute inference models are loaded."""
+        return self.language_identifier.is_loaded
+
     def load(self) -> bool:
         """Load underlying pretrained models once at startup."""
         return self.language_identifier.load()

@@ -115,3 +115,12 @@ class HealthResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ok: bool = True
+
+
+class ReadinessResponse(BaseModel):
+    """Response schema for `GET /readyz`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ready: bool
+    models: dict[str, Literal["ready", "unavailable"]]

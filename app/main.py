@@ -1,27 +1,42 @@
 """POST /analyze — take caller audio, return estimated attributes.
 
 The endpoint handles multipart upload parsing, contact ID resolution, bounded
-in-memory reading, timing, response-schema validation, and sanitized error handling
-while keeping audio preprocessing (app/audio.py) and ML inference (app/inference.py)
+in-memory reading, stage timing (validation, decoding, preprocessing, inference,
+total), timeout protection, response-schema validation, and sanitized error handling
+while keeping audio processing (app/audio.py) and ML inference (app/inference.py)
 separated and offloaded from the asyncio event loop.
 
 Privacy: uploaded bytes live only in memory for the duration of the request
-and are never persisted beyond request handling.
+and are never persisted or written to logs.
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
+import os
 import time
 from typing import Annotated
 import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.audio import AudioTooLargeError, AudioValidationError, MAX_AUDIO_BYTES, ingest_audio
+from app.audio import (
+    AudioTimeoutError,
+    AudioTooLargeError,
+    AudioValidationError,
+    CorruptedAudioError,
+    EmptyAudioError,
+    MAX_AUDIO_BYTES,
+    UnsupportedAudioError,
+    ingest_audio,
+    validate_audio_bytes,
+)
 from app.inference import Predictor
 from app.models import (
     AgeBracketAttribute,
@@ -29,8 +44,24 @@ from app.models import (
     GenderAttribute,
     HealthResponse,
     LanguageAttribute,
+    ReadinessResponse,
 )
 
+INGEST_TIMEOUT_SECONDS = float(os.getenv("INGEST_TIMEOUT_SECONDS", "20.0"))
+INFERENCE_TIMEOUT_SECONDS = float(os.getenv("INFERENCE_TIMEOUT_SECONDS", "15.0"))
+
+
+def configure_logging() -> None:
+    """Configure root logging safely without duplicating handlers under Uvicorn/pytest."""
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(
+            level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 predictor = Predictor()
@@ -38,11 +69,35 @@ predictor = Predictor()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await run_in_threadpool(predictor.load)
+    loaded = await run_in_threadpool(predictor.load)
+    if not loaded:
+        logger.error("Startup model initialization failed; service alive in degraded readiness")
     yield
 
 
 app = FastAPI(title="Caller Attribute Inference", lifespan=lifespan)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    logger.warning(
+        "HTTP error status=%d path=%s reason=%s",
+        exc.status_code,
+        request.url.path,
+        exc.detail if isinstance(exc.detail, str) else "http_error",
+    )
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Return sanitized validation details without echoing raw upload bytes or file paths."""
+    sanitized_errors = [
+        {"loc": err.get("loc"), "msg": err.get("msg"), "type": err.get("type")}
+        for err in exc.errors()
+    ]
+    logger.warning("Request validation failed path=%s errors=%d", request.url.path, len(sanitized_errors))
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 @app.exception_handler(Exception)
@@ -76,6 +131,20 @@ async def _read_upload_bounded(audio: UploadFile, max_bytes: int = MAX_AUDIO_BYT
             raise AudioTooLargeError(f"Uploaded audio exceeds maximum size of {max_bytes} bytes")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _classify_audio_error(exc: AudioValidationError) -> str:
+    if isinstance(exc, EmptyAudioError):
+        return "empty_audio"
+    if isinstance(exc, UnsupportedAudioError):
+        return "unsupported_audio_format"
+    if isinstance(exc, AudioTimeoutError):
+        return "decode_timeout"
+    if isinstance(exc, CorruptedAudioError):
+        return "corrupted_audio"
+    if isinstance(exc, AudioTooLargeError):
+        return "upload_too_large"
+    return "invalid_audio"
 
 
 def _build_safe_response(
@@ -112,7 +181,7 @@ def _build_safe_response(
             }
         )
     except ValidationError:
-        logger.exception("Invalid inference output sanitized for contact_id=%s", contact_id)
+        logger.exception("Invalid inference output sanitized contact_id=%s reason=invalid_model_output", contact_id)
         return AnalyzeResponse(
             contact_id=contact_id,
             gender=GenderAttribute(),
@@ -128,56 +197,154 @@ async def healthz() -> HealthResponse:
     return HealthResponse(ok=True)
 
 
+@app.get("/readyz", response_model=ReadinessResponse)
+async def readyz() -> JSONResponse | ReadinessResponse:
+    is_ready = predictor.is_ready
+    payload = ReadinessResponse(
+        ready=is_ready,
+        models={"language": "ready" if is_ready else "unavailable"},
+    )
+    if not is_ready:
+        return JSONResponse(status_code=503, content=payload.model_dump())
+    return payload
+
+
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze(
     audio: Annotated[UploadFile, File(description="Audio recording to analyze")],
     contact_id: Annotated[str | None, Form(description="Optional caller UUID")] = None,
 ) -> AnalyzeResponse:
-    t0 = time.perf_counter()
+    t_total = time.perf_counter()
     resolved_contact_id = _resolve_contact_id(contact_id)
+    logger.info(
+        "Request received contact_id=%s content_type=%s",
+        resolved_contact_id,
+        audio.content_type or "unknown",
+    )
 
     try:
+        t_val = time.perf_counter()
         raw = await _read_upload_bounded(audio, max_bytes=MAX_AUDIO_BYTES)
-        audio_data = await run_in_threadpool(ingest_audio, raw, max_bytes=MAX_AUDIO_BYTES)
+        validate_audio_bytes(raw, max_bytes=MAX_AUDIO_BYTES)
+        validation_ms = int((time.perf_counter() - t_val) * 1000)
+        logger.info(
+            "Audio validation completed contact_id=%s bytes=%d validation_ms=%d",
+            resolved_contact_id,
+            len(raw),
+            validation_ms,
+        )
+
+        audio_data = await asyncio.wait_for(
+            run_in_threadpool(ingest_audio, raw, max_bytes=MAX_AUDIO_BYTES),
+            timeout=INGEST_TIMEOUT_SECONDS,
+        )
     except AudioTooLargeError as exc:
-        logger.warning("Rejected oversized upload contact_id=%s", resolved_contact_id)
+        logger.warning(
+            "Audio validation failed contact_id=%s reason=upload_too_large processing_ms=%d",
+            resolved_contact_id,
+            int((time.perf_counter() - t_total) * 1000),
+        )
         raise HTTPException(status_code=413, detail="Uploaded audio exceeds maximum allowed size") from exc
+    except AudioTimeoutError as exc:
+        logger.error(
+            "Audio decoding timed out contact_id=%s reason=decode_timeout processing_ms=%d",
+            resolved_contact_id,
+            int((time.perf_counter() - t_total) * 1000),
+        )
+        raise HTTPException(status_code=504, detail="Audio processing timed out") from exc
+    except TimeoutError as exc:
+        logger.error(
+            "Audio preprocessing timed out contact_id=%s reason=ingest_timeout processing_ms=%d",
+            resolved_contact_id,
+            int((time.perf_counter() - t_total) * 1000),
+        )
+        raise HTTPException(status_code=504, detail="Audio processing timed out") from exc
     except AudioValidationError as exc:
-        logger.warning("Invalid audio upload contact_id=%s: %s", resolved_contact_id, exc)
+        reason = _classify_audio_error(exc)
+        total_ms = int((time.perf_counter() - t_total) * 1000)
+        logger.warning(
+            "Audio validation/decoding rejected contact_id=%s reason=%s processing_ms=%d",
+            resolved_contact_id,
+            reason,
+            total_ms,
+        )
         return AnalyzeResponse(
             contact_id=resolved_contact_id,
             gender=GenderAttribute(),
             age_bracket=AgeBracketAttribute(),
             language=LanguageAttribute(),
-            processing_ms=int((time.perf_counter() - t0) * 1000),
+            processing_ms=total_ms,
             audio_quality="insufficient",
         )
     finally:
         await audio.close()
 
-    if audio_data.quality == "insufficient":
-        attrs = None
-    else:
-        try:
-            attrs = await run_in_threadpool(predictor.predict_audio, audio_data)
-        except Exception:
-            logger.exception("Inference failure contact_id=%s", resolved_contact_id)
-            attrs = None
+    quality_reasons = ",".join(audio_data.quality_report.reasons) if audio_data.quality_report and audio_data.quality_report.reasons else "none"
+    logger.info(
+        "Audio preprocessing completed contact_id=%s quality=%s duration_s=%.2f decode_ms=%d preprocess_ms=%d reasons=%s",
+        resolved_contact_id,
+        audio_data.quality,
+        audio_data.duration_sec,
+        audio_data.decode_ms,
+        audio_data.preprocess_ms,
+        quality_reasons,
+    )
 
-    processing_ms = int((time.perf_counter() - t0) * 1000)
+    attrs: dict | None = None
+    inference_ms = 0
+    if audio_data.quality == "insufficient":
+        logger.info(
+            "Language inference skipped contact_id=%s reason=insufficient_audio_quality inference_ms=0",
+            resolved_contact_id,
+        )
+    else:
+        t_inf = time.perf_counter()
+        try:
+            attrs = await asyncio.wait_for(
+                run_in_threadpool(predictor.predict_audio, audio_data),
+                timeout=INFERENCE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            inference_ms = int((time.perf_counter() - t_inf) * 1000)
+            logger.error(
+                "Language inference timed out contact_id=%s reason=inference_timeout inference_ms=%d",
+                resolved_contact_id,
+                inference_ms,
+            )
+            raise HTTPException(status_code=504, detail="Language inference timed out")
+        except Exception:
+            inference_ms = int((time.perf_counter() - t_inf) * 1000)
+            logger.exception(
+                "Language inference failed contact_id=%s reason=inference_exception inference_ms=%d",
+                resolved_contact_id,
+                inference_ms,
+            )
+            attrs = None
+        else:
+            inference_ms = int((time.perf_counter() - t_inf) * 1000)
+
+    processing_ms = int((time.perf_counter() - t_total) * 1000)
     response = _build_safe_response(
         contact_id=resolved_contact_id,
         attrs=attrs,
         processing_ms=processing_ms,
         audio_quality=audio_data.quality,
     )
+    if audio_data.quality != "insufficient":
+        logger.info(
+            "Language inference completed contact_id=%s lang=%s conf=%.4f inference_ms=%d",
+            resolved_contact_id,
+            response.language.prediction,
+            response.language.confidence,
+            inference_ms,
+        )
     logger.info(
-        "Analyzed upload contact_id=%s quality=%s duration_s=%.2f lang=%s conf=%.4f processing_ms=%d",
+        "Request completed contact_id=%s quality=%s decode_ms=%d preprocess_ms=%d inference_ms=%d processing_ms=%d",
         resolved_contact_id,
         response.audio_quality,
-        audio_data.duration_sec,
-        response.language.prediction,
-        response.language.confidence,
+        audio_data.decode_ms,
+        audio_data.preprocess_ms,
+        inference_ms,
         response.processing_ms,
     )
     return response
