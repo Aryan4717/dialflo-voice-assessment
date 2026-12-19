@@ -6,6 +6,8 @@ import io
 import os
 import subprocess
 import tempfile
+import threading
+import uuid
 import wave
 
 from fastapi.testclient import TestClient
@@ -27,7 +29,7 @@ from app.audio import (
 import app.audio as audio_module
 import app.main as main_module
 from app.main import app
-from app.models import Attribute
+from app.models import AgeBracketAttribute, Attribute, GenderAttribute, LanguageAttribute
 from app.quality import QualityThresholds, assess_quality_report
 
 client = TestClient(app)
@@ -40,9 +42,9 @@ def _mock_predictor_for_ingestion_tests(monkeypatch):
         main_module.predictor,
         "predict_audio",
         lambda audio_data: {
-            "gender": Attribute(),
-            "age_bracket": Attribute(),
-            "language": Attribute(prediction="en", confidence=0.9),
+            "gender": GenderAttribute(),
+            "age_bracket": AgeBracketAttribute(),
+            "language": LanguageAttribute(prediction="en", confidence=0.9),
         },
     )
 
@@ -116,10 +118,14 @@ def _make_silent_video_mp4_bytes() -> bytes:
 
 def _assert_contract_shape(body: dict) -> None:
     expected_keys = {"contact_id", "gender", "age_bracket", "language", "processing_ms", "audio_quality"}
-    assert expected_keys <= body.keys()
+    assert expected_keys == set(body.keys())
+    uuid.UUID(body["contact_id"])
+    assert isinstance(body["processing_ms"], int) and body["processing_ms"] >= 0
     assert body["audio_quality"] in {"good", "degraded", "insufficient"}
     for attr_key in ("gender", "age_bracket", "language"):
         assert set(body[attr_key].keys()) == {"prediction", "confidence"}
+    assert body["gender"] == {"prediction": "unknown", "confidence": 0.0}
+    assert body["age_bracket"] == {"prediction": "unknown", "confidence": 0.0}
 
 
 def test_healthz():
@@ -513,4 +519,48 @@ def test_invalid_waveforms_raise_invalid_waveform_error():
 
     with pytest.raises(InvalidWaveformError):
         normalize_waveform(np.array(["a", "b"]), orig_sr=sr)
+
+
+def test_analyze_contact_id_validation_and_generation():
+    wav_bytes = _make_wav_bytes(duration_sec=2.0)
+    custom_id = str(uuid.uuid4())
+
+    res_valid = client.post(
+        "/analyze",
+        files={"audio": ("sample.wav", wav_bytes, "audio/wav")},
+        data={"contact_id": custom_id},
+    )
+    assert res_valid.status_code == 200
+    body = res_valid.json()
+    _assert_contract_shape(body)
+    assert body["contact_id"] == custom_id
+    assert body["language"] == {"prediction": "en", "confidence": 0.9}
+
+    res_invalid = client.post(
+        "/analyze",
+        files={"audio": ("sample.wav", wav_bytes, "audio/wav")},
+        data={"contact_id": "not-a-uuid"},
+    )
+    assert res_invalid.status_code == 422
+
+
+def test_analyze_offloads_inference_off_event_loop_thread(monkeypatch):
+    worker_threads: list[int] = []
+    main_thread_id = threading.get_ident()
+
+    def _spy_predict_audio(audio_data):
+        worker_threads.append(threading.get_ident())
+        return {
+            "gender": GenderAttribute(),
+            "age_bracket": AgeBracketAttribute(),
+            "language": LanguageAttribute(prediction="en", confidence=0.87),
+        }
+
+    monkeypatch.setattr(main_module.predictor, "predict_audio", _spy_predict_audio)
+    wav_bytes = _make_wav_bytes(duration_sec=2.0)
+    res = client.post("/analyze", files={"audio": ("sample.wav", wav_bytes, "audio/wav")})
+    assert res.status_code == 200
+    assert len(worker_threads) == 1
+    assert worker_threads[0] != main_thread_id
+    assert res.json()["language"] == {"prediction": "en", "confidence": 0.87}
 
