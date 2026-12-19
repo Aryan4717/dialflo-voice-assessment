@@ -13,9 +13,9 @@ import numpy as np
 import pytest
 import torch
 
-from app.audio import TARGET_SR, ingest_audio
-from app.inference import Predictor
-from app.language import LanguageIdentifier, _compute_confidence_from_log_score
+from app.audio import AudioData, TARGET_SR, ingest_audio
+from app.inference import Predictor, _validate_language_attribute
+from app.language import LanguageConfig, LanguageIdentifier, _compute_confidence_from_log_score
 import app.main as main_module
 from app.main import app
 
@@ -347,28 +347,114 @@ def test_nan_in_out_prob_tensor_handled_gracefully():
     assert pred.low_confidence is True
 
 
-def test_low_confidence_prediction_is_flagged_and_preserves_contract():
-    identifier = LanguageIdentifier(low_confidence_threshold=0.45)
-    identifier._classifier = _FakeClassifier(label="hi: Hindi", top_idx=34, top_prob=0.28)
+def test_low_confidence_prediction_returns_unknown_and_preserves_contract():
+    identifier = LanguageIdentifier(min_confidence=0.45)
+    identifier._classifier = _FakeClassifier(label="hi: Hindi", top_idx=35, top_prob=0.28)
 
     wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
     pred = identifier.predict(wave, TARGET_SR)
-    assert pred.language == "hi"
-    assert abs(pred.confidence - 0.28) < 1e-4
+    assert pred.language == "unknown"
+    assert pred.confidence == 0.0
     assert pred.low_confidence is True
+    assert pred.rejection_reason == "below_confidence_threshold"
+    assert pred.raw_language == "hi"
+    assert abs(pred.raw_confidence - 0.28) < 1e-4
 
-    # Configurable stricter threshold flags 0.75 as low confidence
-    strict_identifier = LanguageIdentifier(low_confidence_threshold=0.85)
+    # Configurable stricter threshold rejects 0.75 as unknown
+    strict_identifier = LanguageIdentifier(min_confidence=0.85)
     strict_identifier._classifier = _FakeClassifier(label="en: English", top_idx=20, top_prob=0.75)
     strict_pred = strict_identifier.predict(wave, TARGET_SR)
-    assert strict_pred.language == "en"
-    assert strict_pred.low_confidence is True
+    assert strict_pred.language == "unknown"
+    assert strict_pred.confidence == 0.0
+    assert strict_pred.rejection_reason == "below_confidence_threshold"
 
-    # API response contract remains intact
+    # API response contract returns unknown + 0.0 confidence consistently
     predictor = Predictor(language_identifier=identifier)
     attrs = predictor.predict(wave, TARGET_SR)
-    assert attrs["language"].prediction == "hi"
-    assert abs(attrs["language"].confidence - 0.28) < 1e-4
+    assert attrs["language"].prediction == "unknown"
+    assert attrs["language"].confidence == 0.0
     assert attrs["gender"].prediction == "unknown"
     assert attrs["age_bracket"].prediction == "unknown"
+
+
+def test_ambiguous_close_tie_returns_unknown():
+    probs = torch.full((1, 107), float(np.log(0.0005)), dtype=torch.float32)
+    probs[0, 20] = float(np.log(0.48))  # en
+    probs[0, 34] = float(np.log(0.46))  # margin = 0.02 < 0.05
+
+    identifier = LanguageIdentifier(min_confidence=0.45, min_margin=0.05)
+    identifier._classifier = _RawScoreClassifier(
+        out_prob=probs,
+        score=torch.tensor([float(np.log(0.48))], dtype=torch.float32),
+        index=torch.tensor([20], dtype=torch.long),
+        text_lab=["en: English"],
+    )
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+    pred = identifier.predict(wave, TARGET_SR)
+    assert pred.language == "unknown"
+    assert pred.confidence == 0.0
+    assert pred.rejection_reason == "ambiguous_prediction"
+    assert pred.raw_language == "en"
+    assert abs(pred.raw_confidence - 0.48) < 1e-4
+
+
+def test_unsupported_language_and_canonical_labels():
+    wave = np.ones(TARGET_SR, dtype=np.float32) * 0.1
+
+    # Canonical ISO alias mapping: iw -> he, jw -> jv
+    id_he = LanguageIdentifier()
+    id_he._classifier = _FakeClassifier(label="iw: Hebrew", top_idx=44, top_prob=0.88)
+    pred_he = id_he.predict(wave, TARGET_SR)
+    assert pred_he.language == "he"
+    assert abs(pred_he.confidence - 0.88) < 1e-4
+
+    # Unsupported allowlist rejection
+    id_restricted = LanguageIdentifier(supported_languages={"en", "es"})
+    id_restricted._classifier = _FakeClassifier(label="fr: French", top_idx=28, top_prob=0.92)
+    pred_fr = id_restricted.predict(wave, TARGET_SR)
+    assert pred_fr.language == "unknown"
+    assert pred_fr.confidence == 0.0
+    assert pred_fr.rejection_reason == "unsupported_language"
+    assert pred_fr.raw_language == "fr"
+
+    # Malformed label rejected to unknown
+    id_bad_label = LanguageIdentifier()
+    id_bad_label._classifier = _FakeClassifier(label="not_a_valid_code_123", top_idx=20, top_prob=0.9)
+    pred_bad = id_bad_label.predict(wave, TARGET_SR)
+    assert pred_bad.language == "unknown"
+    assert pred_bad.confidence == 0.0
+    assert pred_bad.rejection_reason == "invalid_model_output"
+
+
+def test_insufficient_audio_and_env_config(monkeypatch):
+    monkeypatch.setenv("LANGUAGE_MIN_CONFIDENCE", "0.60")
+    monkeypatch.setenv("LANGUAGE_MIN_MARGIN", "0.10")
+    monkeypatch.setenv("LANGUAGE_SUPPORTED_CODES", "en,es,iw")
+
+    cfg = LanguageConfig.from_env()
+    assert cfg.min_confidence == 0.60
+    assert cfg.min_margin == 0.10
+    assert cfg.supported_languages == frozenset({"en", "es", "he"})
+
+    identifier = LanguageIdentifier(config=cfg)
+    identifier._classifier = _FakeClassifier(label="en: English", top_idx=20, top_prob=0.90)
+
+    silent_audio = AudioData(
+        waveform=np.zeros(TARGET_SR, dtype=np.float32),
+        sample_rate=TARGET_SR,
+        duration_sec=1.0,
+        quality="insufficient",
+    )
+    pred = identifier.predict_audio(silent_audio)
+    assert pred.language == "unknown"
+    assert pred.confidence == 0.0
+    assert pred.rejection_reason == "insufficient_audio_quality"
+
+    # API attribute validation rejects invalid predictions/scores
+    assert _validate_language_attribute("EN!", 0.9).prediction == "unknown"
+    assert _validate_language_attribute("en", float("nan")).prediction == "unknown"
+    assert _validate_language_attribute("en", 0.0).prediction == "unknown"
+    valid_attr = _validate_language_attribute("en", 0.87654)
+    assert valid_attr.prediction == "en"
+    assert valid_attr.confidence == 0.8765
 
