@@ -30,9 +30,10 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 - **Planned Approach:** Pretrained [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`) operating on 16 kHz mono waveforms decoded by FFmpeg.
 - **Current State:** `Predictor` in `app/inference.py` is a stub returning `prediction="unknown"` and `confidence=0.0`.
 
-### Secondary Feature: Gender Classification (**Planned — Bonus**)
-- **Goal:** Estimate caller gender (`male | female | unknown`) with a confidence score alongside language identification so a second attribute is populated in `POST /analyze`.
-- **Current State:** Not yet implemented (`gender` currently returns `"unknown"` with `0.0` confidence).
+### Secondary Feature: Gender Classification (`app/gender.py` — **Component Implemented**)
+- **Model & License:** [`JaesungHuh/voice-gender-classifier`](https://huggingface.co/JaesungHuh/voice-gender-classifier) (`ECAPA_gender` derived from `TaoRuijie/ECAPA-TDNN`, **MIT License**), ~61.9 MB public `model.safetensors` loaded once via `huggingface_hub.PyTorchModelHubMixin` + `safetensors==0.8.0` on CPU (`~38–48 ms` per clip) without paid APIs or `transformers`.
+- **Input & Score Semantics:** Consumes the shared 16 kHz mono `float32` `AudioData` waveform (`[1, time]`) and outputs 2 raw logits (`{0: "male", 1: "female"}`) converted via `softmax(logits, dim=-1)` into uncalibrated scores; predictions below `GENDER_MIN_CONFIDENCE` (default `0.60`), on `insufficient` audio, or with invalid outputs return `"unknown"` (`0.0`).
+- **Important Note:** Estimates **perceived vocal gender categories** from acoustic features learned on VoxCeleb2—it does not determine gender identity and reflects dataset biases. (Wiring `GenderClassifier` into `POST /analyze` `Predictor` is handled separately.)
 
 ### Audio Ingestion & Quality Assessment (**Planned**)
 - **Goal:** Decode uploaded audio (`WAV`, `MP3`, `WebM/Opus`, etc.) into a 16 kHz mono `float32` waveform via FFmpeg, assess signal quality (`good | degraded | insufficient`) using duration, energy/RMS, SNR, and clipping heuristics, and fail gracefully on invalid uploads instead of returning HTTP 500.
