@@ -1,16 +1,34 @@
 services:
   api:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-false}
     ports:
-      - "8000:8000"
+      - "${PORT:-8000}:${PORT:-8000}"
     environment:
       - PYTHONUNBUFFERED=1
+      - PORT=${PORT:-8000}
       - HF_HOME=/app/.cache/huggingface
       - TORCH_HOME=/app/.cache/torch
-      - HF_HUB_DISABLE_TELEMETRY=1
       - SPEECHBRAIN_CACHE_DIR=/app/.cache/speechbrain
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - LANG_MIN_CONFIDENCE=${LANG_MIN_CONFIDENCE:-0.45}
+      - LANG_MIN_MARGIN=${LANG_MIN_MARGIN:-0.05}
+      - GENDER_MIN_CONFIDENCE=${GENDER_MIN_CONFIDENCE:-0.60}
+      - GENDER_DEGRADED_MIN_CONFIDENCE=${GENDER_DEGRADED_MIN_CONFIDENCE:-0.75}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     volumes:
       - model_cache:/app/.cache
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.getenv('PORT', '8000') + '/readyz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
 
 volumes:
   model_cache:

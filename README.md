@@ -230,11 +230,14 @@ Tests use `pytest` and FastAPI's `TestClient` (backed by `httpx`).
 
 ## Docker & Docker Compose
 
-The `Dockerfile` uses `python:3.12-slim`, installs `ffmpeg` and `libsndfile1`, installs CPU-only PyTorch/TorchAudio wheels (`https://download.pytorch.org/whl/cpu`) followed by `requirements.txt`, and configures portable `/app/.cache` paths. `docker-compose.yml` mounts a named `model_cache` volume at `/app/.cache` so public model weights persist across container restarts without private credentials or host-specific paths.
+The `Dockerfile` uses `python:3.12-slim-bookworm` with a strict `.dockerignore` (excluding `.venv/`, `.git/`, `.cache/`, `evaluation/`, `tests/`, `frontend/`, and `.env*`), installs `ffmpeg` and `libsndfile1`, installs CPU-only PyTorch/TorchAudio wheels plus pinned `requirements.txt`, runs as non-root user `appuser` (`10001:10001`), and executes `uvicorn app.main:app`. `docker-compose.yml` mounts a persistent `model_cache` volume at `/app/.cache` (and ephemeral `tmpfs` at `/tmp`) so downloaded model weights persist across restarts without persisting uploaded audio or requiring credentials.
 
 ```bash
-# Build and start the API container
+# Build and start the API container (downloads & caches model weights on first boot)
 docker compose up --build
+
+# Or pre-bake pretrained weights into the image for zero-cold-start deployments:
+docker build --build-arg PRELOAD_MODELS=true -t voice-attribute-api:latest .
 
 # Run in detached mode
 docker compose up --build -d
@@ -247,6 +250,7 @@ Verify the containerized service:
 
 ```bash
 curl http://localhost:8000/healthz
+curl http://localhost:8000/readyz
 ```
 
 ---
