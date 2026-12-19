@@ -17,16 +17,17 @@ _VALID_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 
 
 def _validate_language_attribute(prediction: str, confidence: float) -> LanguageAttribute:
-    """Ensure API response always holds canonical `'unknown'` or valid ISO code + finite score."""
+    """Ensure API response always holds canonical `'unknown'` or valid ISO code + finite [0, 1] score."""
     if not isinstance(prediction, str) or not prediction or prediction == "unknown" or not _VALID_LANG_RE.match(prediction):
         return LanguageAttribute(prediction="unknown", confidence=0.0)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         return LanguageAttribute(prediction="unknown", confidence=0.0)
-    if not math.isfinite(float(confidence)) or float(confidence) <= 0.0:
+    conf_val = float(confidence)
+    if not math.isfinite(conf_val) or conf_val <= 0.0 or conf_val > 1.0:
         return LanguageAttribute(prediction="unknown", confidence=0.0)
     return LanguageAttribute(
         prediction=prediction,
-        confidence=round(min(1.0, float(confidence)), 4),
+        confidence=round(conf_val, 4),
     )
 
 
