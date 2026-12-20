@@ -8,7 +8,7 @@ import { Sidebar } from "./components/Sidebar";
 import { VoiceOrbStage } from "./components/VoiceOrbStage";
 import { probeAudioDuration, validateAudioFile } from "./config/audio";
 import { useAudioRecorder } from "./hooks/useAudioRecorder";
-import { analyzeAudio, ApiRequestError, checkBackendStatus } from "./services/analyzeApi";
+import { analyzeAudio, ApiRequestError } from "./services/analyzeApi";
 import type {
   AnalysisStatus,
   AnalyzeResponse,
@@ -28,15 +28,13 @@ export function App() {
   const [result, setResult] = useState<AnalyzeResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
-  const [modelReady, setModelReady] = useState(false);
-
   const {
     recordingStatus,
     durationSec: recordingDurationSec,
     recordedFile,
     previewUrl,
     recorderError,
+    mediaStream,
     startRecording,
     stopRecording,
     discardRecording,
@@ -46,15 +44,7 @@ export function App() {
   const requestAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void checkBackendStatus(controller.signal).then(({ online, ready }) => {
-      if (!controller.signal.aborted) {
-        setBackendOnline(online);
-        setModelReady(ready);
-      }
-    });
     return () => {
-      controller.abort();
       requestAbortRef.current?.abort();
     };
   }, []);
@@ -76,7 +66,6 @@ export function App() {
       if (controller.signal.aborted) return;
       setResult(response);
       setStatus("success");
-      setBackendOnline(true);
     } catch (err) {
       if (controller.signal.aborted) return;
       const message =
@@ -205,8 +194,6 @@ export function App() {
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
-        backendOnline={backendOnline}
-        modelReady={modelReady}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
       />
@@ -228,7 +215,6 @@ export function App() {
             </button>
 
             <div>
-              <span className="page-eyebrow">Caller Voice Intelligence</span>
               <h1 className="page-title">
                 {activeSection === "analyze"
                   ? "Caller Attribute Analysis"
@@ -245,41 +231,37 @@ export function App() {
 
         {activeSection === "analyze" ? (
           <div className="workspace-grid">
-            <section className="card" aria-label="Voice upload and analysis controls">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Voice Input</h2>
-                  <p className="card-subtitle">Upload an audio clip or record from your microphone</p>
+            <section className="stage-panel" aria-label="Voice upload and analysis controls">
+              <div className="stage-toolbar">
+                <div className="mode-switch" role="tablist" aria-label="Audio input mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={inputMode === "upload"}
+                    className={`mode-tab ${inputMode === "upload" ? "mode-tab--active" : ""}`}
+                    onClick={() => handleModeSwitch("upload")}
+                    disabled={isModeSwitchLocked}
+                  >
+                    Upload File
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={inputMode === "record"}
+                    className={`mode-tab ${inputMode === "record" ? "mode-tab--active" : ""}`}
+                    onClick={() => handleModeSwitch("record")}
+                    disabled={isModeSwitchLocked}
+                  >
+                    Record Mic
+                  </button>
                 </div>
                 <span className="pill-badge pill-badge--neutral">16 kHz Mono Target</span>
-              </div>
-
-              <div className="mode-switch" role="tablist" aria-label="Audio input mode">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inputMode === "upload"}
-                  className={`mode-tab ${inputMode === "upload" ? "mode-tab--active" : ""}`}
-                  onClick={() => handleModeSwitch("upload")}
-                  disabled={isModeSwitchLocked}
-                >
-                  Upload File
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inputMode === "record"}
-                  className={`mode-tab ${inputMode === "record" ? "mode-tab--active" : ""}`}
-                  onClick={() => handleModeSwitch("record")}
-                  disabled={isModeSwitchLocked}
-                >
-                  Record Mic
-                </button>
               </div>
 
               <VoiceOrbStage
                 status={status}
                 recordingStatus={inputMode === "record" ? recordingStatus : "idle"}
+                mediaStream={inputMode === "record" ? mediaStream : null}
               />
 
               {inputMode === "upload" ? (

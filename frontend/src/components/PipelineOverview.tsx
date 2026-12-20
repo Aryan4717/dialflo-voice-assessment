@@ -1,6 +1,6 @@
 export function PipelineOverview() {
   return (
-    <section className="card" aria-label="Pipeline and privacy architecture">
+    <section className="pipeline-panel" aria-label="Pipeline and privacy architecture">
       <div className="card-header">
         <div>
           <h2 className="card-title">Audio Processing Pipeline &amp; Privacy</h2>
@@ -38,7 +38,7 @@ export function PipelineOverview() {
         </div>
       </div>
 
-      <div className="alert-banner alert-banner--warning" style={{ marginTop: "18px" }}>
+      <div className="alert-banner alert-banner--warning pipeline-privacy">
         <strong>Privacy Guarantee:</strong> Neither the frontend nor the backend persists audio to browser storage, databases, or permanent disk storage.
       </div>
     </section>

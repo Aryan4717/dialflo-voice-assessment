@@ -69,6 +69,7 @@ export interface UseAudioRecorderResult {
   recordedFile: File | null;
   previewUrl: string | null;
   recorderError: string | null;
+  mediaStream: MediaStream | null;
   startRecording: () => Promise<void>;
   stopRecording: () => void;
   discardRecording: () => void;
@@ -80,6 +81,7 @@ export function useAudioRecorder(): UseAudioRecorderResult {
   const [recordedFile, setRecordedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [recorderError, setRecorderError] = useState<string | null>(null);
+  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -107,6 +109,7 @@ export function useAudioRecorder(): UseAudioRecorderResult {
       });
       streamRef.current = null;
     }
+    setMediaStream(null);
   }, []);
 
   const revokePreview = useCallback(() => {
@@ -225,6 +228,7 @@ export function useAudioRecorder(): UseAudioRecorderResult {
     }
 
     streamRef.current = stream;
+    setMediaStream(stream);
 
     let recorder: MediaRecorder;
     try {
@@ -328,6 +332,7 @@ export function useAudioRecorder(): UseAudioRecorderResult {
     recordedFile,
     previewUrl,
     recorderError,
+    mediaStream,
     startRecording,
     stopRecording,
     discardRecording,

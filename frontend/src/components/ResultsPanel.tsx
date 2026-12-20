@@ -22,7 +22,7 @@ export function ResultsPanel({
 }: ResultsPanelProps) {
   if (status === "loading") {
     return (
-      <section className="card" aria-label="Analysis results">
+      <section className="results-panel" aria-label="Analysis results">
         <div className="card-header">
           <div>
             <h2 className="card-title">Attribute Inference</h2>
@@ -46,7 +46,7 @@ export function ResultsPanel({
 
   if (status === "error" && errorMessage) {
     return (
-      <section className="card" aria-label="Analysis results">
+      <section className="results-panel" aria-label="Analysis results">
         <div className="card-header">
           <div>
             <h2 className="card-title">Attribute Inference</h2>
@@ -88,7 +88,7 @@ export function ResultsPanel({
     const ageIsUnknown = result.age_bracket.prediction.trim().toLowerCase() === "unknown";
 
     return (
-      <section className="card" aria-label="Analysis results">
+      <section className="results-panel" aria-label="Analysis results">
         <div className="card-header">
           <div>
             <h2 className="card-title">Attribute Inference</h2>
@@ -158,7 +158,7 @@ export function ResultsPanel({
                   <div
                     className="confidence-fill"
                     style={{
-                      width: `${Math.min(100, Math.max(0, result.language.confidence * 100))}%`,
+                      transform: `scaleX(${Math.min(1, Math.max(0, result.language.confidence))})`,
                     }}
                   />
                 </div>
@@ -204,7 +204,7 @@ export function ResultsPanel({
                   <div
                     className="confidence-fill confidence-fill--secondary"
                     style={{
-                      width: `${Math.min(100, Math.max(0, result.gender.confidence * 100))}%`,
+                      transform: `scaleX(${Math.min(1, Math.max(0, result.gender.confidence))})`,
                     }}
                   />
                 </div>
@@ -231,7 +231,7 @@ export function ResultsPanel({
                 <div
                   className="confidence-fill confidence-fill--secondary"
                   style={{
-                    width: `${Math.min(100, Math.max(0, result.age_bracket.confidence * 100))}%`,
+                    transform: `scaleX(${Math.min(1, Math.max(0, result.age_bracket.confidence))})`,
                   }}
                 />
               </div>
@@ -256,7 +256,7 @@ export function ResultsPanel({
   }
 
   return (
-    <section className="card" aria-label="Analysis results">
+    <section className="results-panel" aria-label="Analysis results">
       <div className="card-header">
         <div>
           <h2 className="card-title">Attribute Inference</h2>

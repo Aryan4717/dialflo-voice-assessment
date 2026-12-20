@@ -230,7 +230,7 @@ cd frontend && npm run test:run && npm run build
 - **Uncalibrated confidence scores:** Both models emit raw/exponentiated softmax posteriors rather than statistically calibrated probabilities; scores indicate relative model preference, not correctness guarantees.
 - **Perceived vocal gender & dataset bias:** `JaesungHuh/voice-gender-classifier` estimates perceived vocal gender (`male`/`female`/`unknown`) from VoxCeleb2 celebrity interviews (adult, English-skewed speech) and never determines gender identity.
 - **Short progressive chunks:** During streaming (`WS /ws/analyze`), very short early chunks (~1.0 s) can produce transient language misclassifications before stabilizing as more speech accumulates (e.g., 5.0 s).
-- **Public evaluation corpora not bundled:** `evaluation/public_dataset/` is gitignored and ships empty; Common Voice (CC0) or VoxCeleb (gated non-commercial) must be downloaded locally before running `evaluation/scripts/run_evaluation.py` for real corpus benchmarks.
+- **Public evaluation corpora not bundled in git:** `evaluation/public_dataset/` is gitignored. A local Common Voice 22.0 test extract can live there for offline runs, but the audio is never committed. VoxCeleb remains optional and gated.
 
 ---
 
@@ -302,10 +302,15 @@ Clients can stream audio chunks continuously over `WS /ws/analyze` without break
 ### Evaluation Harness & Dataset Requirements (`evaluation/` — **Implemented**)
 - **Single-Command Runner:**
   ```bash
+  # Full local Common Voice test extract
   .venv/bin/python evaluation/scripts/run_evaluation.py
+
+  # Reported 400-clip balanced subset used in the README evaluation report
+  EVAL_COMMON_VOICE_DIR=evaluation/public_dataset/common_voice_eval \
+    .venv/bin/python evaluation/scripts/run_evaluation.py
   ```
 - **What it measures:** Evaluates language identification (`SpeechBrain VoxLingua107`) and perceived vocal gender (`JaesungHuh/voice-gender-classifier`) independently on locally extracted public datasets—reporting accuracy, macro/weighted precision/recall/F1, per-class breakdown, confusion matrix, unknown rate, coverage, selective accuracy, ECE, Brier scores ([scikit-learn calibration](https://scikit-learn.org/stable/modules/calibration.html)), latency percentiles, and skipped counts without fabricating metrics or auto-downloading corpora.
-- **Reports & Privacy:** Writes separate JSON reports and a side-by-side summary into `evaluation/reports/` (gitignored). See `evaluation/metadata/README.md` for Mozilla Common Voice (CC0 1.0) and VoxCeleb (non-commercial research-only) download and extraction instructions.
+- **Reports & Privacy:** Writes separate JSON reports and a side-by-side summary into `evaluation/reports/` (gitignored). See `evaluation/metadata/README.md` for Mozilla Common Voice (CC0 1.0) and VoxCeleb (non-commercial research-only) download and extraction instructions. The measured Common Voice run is summarized at the end of this README.
 
 ---
 
@@ -356,11 +361,7 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
 - **Hugging Face download or permission errors in Docker:**
   Confirm outbound HTTPS access to `huggingface.co` for public model weights and that `HF_HOME` / `SPEECHBRAIN_CACHE_DIR` point to a writable directory (`/app/.cache` in Docker).
 
----
 
-*Assessment Gemini CLI gateway setup instructions remain in [SETUP.md](SETUP.md).*
-
----
 
 ## End-to-End System Architecture
 
@@ -435,3 +436,100 @@ flowchart TB
     Gen -.-> Metrics
     Metrics --> Reports
 ```
+
+---
+
+## Dashboard
+
+Voxline is the reviewer-facing console for this service: a quiet black-and-white workspace where a clip is staged, the orb holds the capture moment, and spoken language, perceived vocal gender, quality, and confidence appear as soon as the backend returns.
+
+### Desktop look
+
+The wide layout keeps the full assessment loop in one view. The left rail holds Voxline and the two working pages. The center stage is built around the voice orb, upload or record controls, and the Analyze action. The right panel waits for Attribute Inference, so the reviewer always sees capture and outcome together.
+
+![Voxline desktop console with the voice orb, upload stage, and empty attribute panel](.impeccable/review/desktop.png)
+
+### Mobile look
+
+On a narrow screen the same console folds into a single column. The menu opens the navigation, the orb stays the visual center, and upload remains one tap away, so a reviewer can still capture and inspect a recording from a phone-sized viewport.
+
+![Voxline mobile console with the voice orb and upload controls](.impeccable/review/mobile.png)
+
+### Analysis result
+
+After a successful run, the stage confirms that analysis is complete and the attribute panel fills with the live backend response. In this capture the clip is classified as English at 99.3% and Female at 99.6%, with Good audio quality, processing time, and a contact ID, plus a clear path to analyze another recording.
+
+![Voxline analysis result showing English, Female, Good quality, and confidence scores](.impeccable/review/result.png)
+
+---
+
+## Evaluation dataset
+
+The offline harness was run on **Mozilla Common Voice Scripted Speech Corpus 22.0**, speaker-disjoint `test` split, license **CC0 1.0**. The local extract holds the full test clips for five languages. The published scores below come from a balanced 400-clip subset so language and gender can be compared on the same recordings.
+
+| Item | Local evaluation set |
+| :--- | :--- |
+| Dataset | Mozilla Common Voice 22.0 |
+| Split | `test` (speaker-disjoint) |
+| Languages | English, Hindi, Spanish, German, French |
+| Full local test clips | English 16,401 · Hindi 3,343 · Spanish 15,893 · German 16,197 · French 16,186 |
+| Reported subset | 80 clips per language, 400 total |
+| Gender balance in subset | 40 male and 40 female volunteer labels per language |
+| Speakers in subset | 330 |
+| Location | `evaluation/public_dataset/common_voice/` and `evaluation/public_dataset/common_voice_eval/` |
+| Git | Audio stays local and gitignored; it is not committed or re-hosted |
+
+VoxCeleb was not included. That corpus is gated, non-commercial, and unnecessary for this Common Voice run.
+
+## Evaluation report
+
+Measured on 20 December 2026 with the repository harness. Language identification and perceived vocal gender were scored separately. Unknown predictions are never counted as correct. Confidence values are uncalibrated softmax scores.
+
+Reproduce the reported subset run:
+
+```bash
+EVAL_COMMON_VOICE_DIR=evaluation/public_dataset/common_voice_eval \
+  .venv/bin/python evaluation/scripts/run_evaluation.py
+```
+
+### Summary
+
+| Dataset | Task | Samples | Accuracy | Selective accuracy | Macro F1 | Coverage | Unknown rate | ECE |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Common Voice 22.0 | Language | 400 | 48.50% | 65.76% | 0.6447 | 73.75% | 26.25% | 0.118 |
+| Common Voice 22.0 | Gender | 400 | 92.25% | 95.10% | 0.9364 | 97.00% | 3.00% | 0.027 |
+
+Three clips were marked `insufficient` by the audio-quality gate and returned as unknown.
+
+### Language identification
+
+SpeechBrain VoxLingua107 was precise when it committed to one of the five languages, and it abstained on 105 clips. High-confidence scores were the most reliable: clips in the 0.80–1.00 band reached 86.25% accuracy.
+
+| Language | Support | Precision | Recall | F1 | Correct |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| German | 80 | 1.0000 | 0.4750 | 0.6441 | 38 |
+| English | 80 | 0.9600 | 0.3000 | 0.4571 | 24 |
+| Spanish | 80 | 1.0000 | 0.5750 | 0.7302 | 46 |
+| French | 80 | 1.0000 | 0.5625 | 0.7200 | 45 |
+| Hindi | 80 | 0.9762 | 0.5125 | 0.6721 | 41 |
+
+Mean latency was 95.3 ms per clip (p50 94.0 ms, p95 119.0 ms).
+
+### Perceived vocal gender
+
+The ECAPA gender classifier matched the volunteer Common Voice labels on 369 of 400 clips. These labels describe perceived vocal category in the corpus metadata; they are not a statement of gender identity.
+
+| True \ Predicted | Female | Male | Unknown |
+| :--- | ---: | ---: | ---: |
+| Female | 189 | 7 | 4 |
+| Male | 12 | 180 | 8 |
+
+Mean latency was 81.6 ms per clip (p50 81.0 ms, p95 96.1 ms). Clips scored at 0.80 or higher reached 96.03% accuracy.
+
+
+
+---
+
+*Assessment Gemini CLI gateway setup instructions remain in [SETUP.md](SETUP.md).*
+
+---

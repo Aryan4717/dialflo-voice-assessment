@@ -36,7 +36,6 @@ export function AudioDropzone({
     if (file) {
       onSelectFile(file);
     }
-    // Reset input value so re-selecting the exact same file triggers onChange
     event.target.value = "";
   };
 
@@ -65,7 +64,7 @@ export function AudioDropzone({
   const canAnalyze = Boolean(selectedFile) && !validationError && !isLoading;
 
   return (
-    <div>
+    <div className="session-panel">
       <div
         className={`dropzone ${isDragOver ? "dropzone--active" : ""} ${isLoading ? "dropzone--disabled" : ""}`}
         onDragOver={handleDragOver}

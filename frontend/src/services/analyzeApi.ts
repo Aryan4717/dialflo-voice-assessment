@@ -1,5 +1,5 @@
 import { buildApiUrl } from "../config/env";
-import type { AnalyzeResponse, ReadinessResponse } from "../types/analysis";
+import type { AnalyzeResponse } from "../types/analysis";
 
 export class ApiRequestError extends Error {
   readonly status: number | null;
@@ -88,24 +88,4 @@ export async function analyzeAudio(file: File, signal?: AbortSignal): Promise<An
   }
 
   return json;
-}
-
-export async function checkBackendStatus(signal?: AbortSignal): Promise<{
-  online: boolean;
-  ready: boolean;
-}> {
-  try {
-    const healthRes = await fetch(buildApiUrl("/healthz"), { method: "GET", signal });
-    if (!healthRes.ok) {
-      return { online: false, ready: false };
-    }
-    const readyRes = await fetch(buildApiUrl("/readyz"), { method: "GET", signal });
-    if (readyRes.ok) {
-      const readyJson = (await readyRes.json()) as Partial<ReadinessResponse>;
-      return { online: true, ready: Boolean(readyJson.ready) };
-    }
-    return { online: true, ready: false };
-  } catch {
-    return { online: false, ready: false };
-  }
 }
