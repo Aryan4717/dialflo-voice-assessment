@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_COMMON_VOICE_DIR = "evaluation/public_dataset/common_voice"
 DEFAULT_VOXCELEB_DIR = "evaluation/public_dataset/voxceleb"
 
-# Canonical 107 language codes supported by speechbrain/lang-id-voxlingua107-ecapa
-# (normalized with legacy aliases iw -> he, jw -> jv to match app/language.py).
+# Canonical language codes accepted by the API after Whisper / ISO normalization
+# (legacy aliases iw -> he, jw -> jv to match app/language.py).
 VOXLINGUA107_SUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "ab", "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs",
@@ -39,7 +39,7 @@ VOXLINGUA107_SUPPORTED_CODES: frozenset[str] = frozenset(
     }
 )
 
-# Explicit BCP-47 / regional locale mappings to VoxLingua107 canonical ISO codes
+# Explicit BCP-47 / regional locale mappings to canonical ISO-639 codes
 _LOCALE_TO_MODEL_CODE: dict[str, str] = {
     "iw": "he",
     "jw": "jv",

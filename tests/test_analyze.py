@@ -8,14 +8,12 @@ import subprocess
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 import uuid
 import wave
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
-import torch
 
 from app.audio import (
     CorruptedAudioError,
@@ -603,20 +601,10 @@ def test_analyze_valid_ogg_opus():
 
 
 def test_analyze_successful_language_prediction_with_mocked_model(monkeypatch):
-    class _MockSpeechBrainModel:
-        def __init__(self):
-            self.hparams = SimpleNamespace(
-                label_encoder=SimpleNamespace(ind2lab={20: "en: English", 21: "es: Spanish"})
-            )
-
-        def classify_batch(self, wavs: torch.Tensor):
+    class _MockWhisperModel:
+        def detect_language(self, audio=None, features=None, **kwargs):
             time.sleep(0.015)  # verify processing_ms captures real elapsed time
-            probs = torch.full((1, 107), 0.0005, dtype=torch.float32)
-            probs[0, 20] = 0.895
-            out_prob = torch.log(probs)
-            score = torch.tensor([out_prob[0, 20].item()], dtype=torch.float32)
-            index = torch.tensor([20], dtype=torch.long)
-            return out_prob, score, index, ["en: English"]
+            return "en", 0.895, [("en", 0.895), ("es", 0.04), ("fr", 0.02)]
 
     # Restore real Predictor.predict_audio so LanguageIdentifier executes against the mocked classifier
     monkeypatch.setattr(
@@ -627,7 +615,7 @@ def test_analyze_successful_language_prediction_with_mocked_model(monkeypatch):
     monkeypatch.setattr(
         main_module.predictor.language_identifier,
         "_classifier",
-        _MockSpeechBrainModel(),
+        _MockWhisperModel(),
     )
     monkeypatch.setattr(main_module.predictor.gender_classifier, "_load_error", "mocked_offline")
 
@@ -644,7 +632,7 @@ def test_analyze_successful_language_prediction_with_mocked_model(monkeypatch):
 
 def test_analyze_model_inference_failure_fails_gracefully(monkeypatch):
     class _BrokenClassifier:
-        def classify_batch(self, wavs: torch.Tensor):
+        def detect_language(self, audio=None, features=None, **kwargs):
             raise RuntimeError("inference kernel error")
 
     monkeypatch.setattr(

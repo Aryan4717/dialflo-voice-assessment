@@ -31,9 +31,9 @@ export function PipelineOverview() {
           </p>
         </div>
         <div className="pipeline-step">
-          <h3>4. VoxLingua107 Inference</h3>
+          <h3>4. Whisper Language Inference</h3>
           <p>
-            Runs SpeechBrain ECAPA-TDNN once-loaded weights on CPU and gates uncertain or ambiguous predictions to <code>unknown</code>.
+            Runs faster-whisper language detection on once-loaded CPU weights and gates uncertain or ambiguous predictions to <code>unknown</code>.
           </p>
         </div>
       </div>
