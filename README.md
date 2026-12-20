@@ -73,7 +73,7 @@ voice-attribute-assessment/
 │   ├── gender.py        # MIT-licensed ECAPA perceived vocal gender classification & unknown gating
 │   ├── inference.py     # Predictor coordinating shared-waveform independent inference
 │   └── streaming.py     # WebSocket chunk buffering, reordering, and non-overlapping progressive inference
-├── frontend/            # React 19 + TypeScript + Vite dashboard + nginx.conf & Dockerfile
+├── frontend/            # React 19 + TypeScript + Vite dashboard + nginx.conf, Dockerfile & vercel.json
 ├── evaluation/          # Dataset loaders, metrics/calibration calculators, report formatter, metadata docs
 ├── tests/               # Backend pytest suite (152 tests across 11 modules)
 ├── samples/
@@ -81,6 +81,7 @@ voice-attribute-assessment/
 ├── requirements.txt     # Pinned Python dependencies
 ├── Dockerfile           # python:3.12-slim-bookworm + ffmpeg + libsndfile1 + non-root appuser
 ├── docker-compose.yml   # Two-service Compose stack (api + frontend) with model_cache volume
+├── vercel.json          # Optional Vercel build settings when the project root is the repo root
 ├── .dockerignore
 ├── .env.example         # Portable runtime & threshold environment variables (no credentials)
 ├── SETUP.md             # Assessment Gemini CLI gateway setup
@@ -267,6 +268,73 @@ Optional build-time model preloading (for air-gapped / zero-cold-start images):
 ```bash
 docker compose build --build-arg PRELOAD_MODELS=true api
 ```
+
+---
+
+## Production deploy: Vercel frontend + Railway backend
+
+Use this split when the dashboard is hosted on Vercel and the FastAPI model service is hosted on Railway. Deploy Railway first, then point Vercel at the public API URL.
+
+```text
+Browser -> Vercel dashboard -> Railway POST /analyze
+```
+
+### 1. Railway backend
+
+1. Create a Railway project from this GitHub repo.
+2. Railway will detect the root `Dockerfile`. The container already listens on `0.0.0.0` and honors Railway's `PORT`.
+3. Set service variables:
+
+```dotenv
+CORS_ORIGINS=https://your-app.vercel.app
+HF_HOME=/app/.cache/huggingface
+TORCH_HOME=/app/.cache/torch
+SPEECHBRAIN_CACHE_DIR=/app/.cache/speechbrain
+HF_HUB_DISABLE_TELEMETRY=1
+LANGUAGE_MIN_CONFIDENCE=0.45
+LANGUAGE_MIN_MARGIN=0.05
+GENDER_MIN_CONFIDENCE=0.60
+GENDER_DEGRADED_MIN_CONFIDENCE=0.75
+RAILWAY_RUN_UID=0
+RAILWAY_HEALTHCHECK_TIMEOUT_SEC=600
+```
+
+Replace the Vercel origin after the frontend is live. Add preview URLs too if needed, comma-separated.
+
+4. Allocate at least 2 GB RAM, preferably 4 GB. CPU PyTorch plus both models need that headroom.
+5. Attach a volume mounted at `/app/.cache` so downloaded weights survive restarts. `RAILWAY_RUN_UID=0` is required because the image runs as non-root and Railway volumes mount as root.
+6. Generate a public domain, then set the health check path to `/readyz`. `/healthz` only proves the process is up; `/readyz` stays 503 until the models are loaded.
+7. Confirm:
+
+```bash
+curl https://your-api.up.railway.app/healthz
+curl https://your-api.up.railway.app/readyz
+```
+
+### 2. Vercel frontend
+
+1. Import the same GitHub repo.
+2. Preferred: set **Root Directory** to `frontend`. `frontend/vercel.json` already sets the Vite framework and SPA rewrite.
+3. If you leave the project root as the repo root, the root `vercel.json` builds `frontend/` and publishes `frontend/dist`.
+4. Set this environment variable before the first build:
+
+```dotenv
+VITE_API_BASE_URL=https://your-api.up.railway.app
+```
+
+No trailing slash. Vite bakes this value in at build time, so changing it later requires a redeploy.
+
+5. After Vercel gives you `https://your-app.vercel.app`, put that exact origin into Railway `CORS_ORIGINS` and redeploy the API if needed.
+
+### 3. Verify
+
+Open the Vercel URL, upload a clip, and analyze. The browser should call `POST https://your-api.up.railway.app/analyze`.
+
+- CORS error: `CORS_ORIGINS` does not match the Vercel origin.
+- Frontend calls `/analyze` on the Vercel domain: `VITE_API_BASE_URL` was missing during the Vercel build.
+- `/readyz` stays 503: models are still downloading or failed to load. Check Railway logs and Hugging Face egress.
+
+The dashboard currently uses `POST /analyze` only. Local Docker Nginx is not used on Vercel.
 
 ---
 
