@@ -2,7 +2,7 @@
 
 A FastAPI service that infers caller attributes (such as spoken language and gender) directly from raw voice audio—without prior caller metadata—returning a structured prediction, confidence score, and audio quality flag for real-time voice AI workflows.
 
-> **Project Status:** Audio ingestion/quality assessment, SpeechBrain VoxLingua107 language identification, MIT-licensed ECAPA perceived vocal gender classification, WebSocket progressive streaming (`WS /ws/analyze`), React + Vite dashboard (`frontend/`), evaluation harness (`evaluation/`), and two-service Docker Compose deployment (`api` + `frontend`) are **implemented and verified**. `age_bracket` remains unimplemented (`"unknown"`, `0.0`).
+> **Project Status:** Audio ingestion/quality assessment, MIT-licensed Whisper language identification, MIT-licensed ECAPA perceived vocal gender classification, WebSocket progressive streaming (`WS /ws/analyze`), React + Vite dashboard (`frontend/`), evaluation harness (`evaluation/`), and two-service Docker Compose deployment (`api` + `frontend`) are **implemented and verified**. `age_bracket` remains unimplemented (`"unknown"`, `0.0`).
 
 ---
 
@@ -10,9 +10,9 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| Python 3.12 & pinned dependency stack | **Implemented** | `requirements.txt` (FastAPI, Uvicorn, Pydantic, NumPy, SciPy, PyTorch 2.8, TorchAudio 2.8, SpeechBrain 1.1.2, Safetensors 0.8, pytest, HTTPX) |
+| Python 3.12 & pinned dependency stack | **Implemented** | `requirements.txt` (FastAPI, Uvicorn, Pydantic, NumPy, SciPy, PyTorch 2.8, TorchAudio 2.8, faster-whisper 1.2.1, Safetensors 0.8, pytest, HTTPX) |
 | Audio decoding & quality assessment (`app/audio.py`, `app/quality.py`) | **Implemented** | In-memory FFmpeg container decoding (`WAV`, `MP3`, `M4A`, `OGG`, `WebM/Opus`), SciPy polyphase resampling to 16 kHz mono, signal quality scoring |
-| Primary feature: Language identification (`app/language.py`) | **Implemented** | `speechbrain/lang-id-voxlingua107-ecapa` (Apache-2.0), canonical ISO-639 mapping, confidence/margin gating |
+| Primary feature: Language identification (`app/language.py`) | **Implemented** | faster-whisper `small` (MIT), canonical ISO-639 mapping, confidence/margin gating |
 | Secondary feature: Gender classification (`app/gender.py`) | **Implemented** | `JaesungHuh/voice-gender-classifier` (`ECAPA_gender`, MIT), perceived vocal gender categories (`male`/`female`/`unknown`) |
 | Age bracket classification | **Out of Scope / Unimplemented** | Always returns `{"prediction": "unknown", "confidence": 0.0}` |
 | FastAPI endpoints (`app/main.py`, `app/models.py`) | **Implemented** | `GET /healthz`, `GET /readyz`, `POST /analyze`, `WS /ws/analyze`, strict Pydantic v2 contracts |
@@ -25,8 +25,8 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 ## Features
 
 ### Primary Feature: Language Identification (`app/language.py` — **Implemented**)
-- **Model & License:** [SpeechBrain VoxLingua107 ECAPA-TDNN](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) (`speechbrain/lang-id-voxlingua107-ecapa`, **Apache-2.0**) running on CPU on 16 kHz mono waveforms decoded by FFmpeg.
-- **Confidence & Ambiguity Handling:** Converts log-softmax outputs via `exp(score)` into uncalibrated softmax scores across 107 classes, normalizes legacy tags (`iw -> he`, `jw -> jv`), and gates uncertain/ambiguous predictions (`LANGUAGE_MIN_CONFIDENCE=0.45`, `LANGUAGE_MIN_MARGIN=0.05`) to `"unknown"` (`0.0`).
+- **Model & License:** [OpenAI Whisper](https://github.com/openai/whisper) language detection via [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) (`small` by default, **MIT**) running on CPU with `int8` on the first 30 seconds of 16 kHz mono waveforms decoded by FFmpeg. Override the size with `LANGUAGE_MODEL_SOURCE=tiny|base|small|medium`.
+- **Confidence & Ambiguity Handling:** Uses Whisper's language probability in `[0.0, 1.0]`, normalizes legacy tags (`iw -> he`, `jw -> jv`), and gates uncertain/ambiguous predictions (`LANGUAGE_MIN_CONFIDENCE=0.45`, `LANGUAGE_MIN_MARGIN=0.05`) to `"unknown"` (`0.0`).
 
 ### Secondary Feature: Gender Classification (`app/gender.py` — **Implemented**)
 - **Model & License:** [`JaesungHuh/voice-gender-classifier`](https://huggingface.co/JaesungHuh/voice-gender-classifier) (`ECAPA_gender` derived from `TaoRuijie/ECAPA-TDNN`, **MIT License**), ~61.9 MB public `model.safetensors` loaded once via `huggingface_hub.PyTorchModelHubMixin` + `safetensors==0.8.0` on CPU (`~38–48 ms` per clip) without paid APIs or `transformers`.
@@ -48,14 +48,14 @@ A FastAPI service that infers caller attributes (such as spoken language and gen
 | **Uvicorn** (`0.32.1`) | ASGI server running the FastAPI application | [www.uvicorn.org](https://www.uvicorn.org/) |
 | **Pydantic** (`2.10.3`) | Request/response schema validation (`Attribute`, `AnalyzeResponse`) | [docs.pydantic.dev/latest](https://docs.pydantic.dev/latest/) |
 | **FFmpeg** (system binary) | Decoding and resampling compressed/browser audio formats to 16 kHz mono PCM | [ffmpeg.org/documentation.html](https://ffmpeg.org/documentation.html) |
-| **SpeechBrain** (`1.1.2`) | Pretrained spoken language identification (`EncoderClassifier`) | [speechbrain.readthedocs.io](https://speechbrain.readthedocs.io/) |
-| **PyTorch & TorchAudio** (`2.8.0`) | Tensor runtime and audio model execution backend required by SpeechBrain | [pytorch.org/docs/stable](https://pytorch.org/docs/stable/index.html) |
+| **faster-whisper** (`1.2.1`) | CTranslate2 Whisper language detection on CPU (`int8`) | [github.com/SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper) |
+| **PyTorch & TorchAudio** (`2.8.0`) | Tensor runtime required by the MIT ECAPA gender classifier | [pytorch.org/docs/stable](https://pytorch.org/docs/stable/index.html) |
 | **NumPy** (`2.1.3`) | In-memory waveform array manipulation | [numpy.org/doc/stable](https://numpy.org/doc/stable/) |
 | **pytest** (`8.3.4`) | Automated test runner | [docs.pytest.org/en/stable](https://docs.pytest.org/en/stable/) |
 | **HTTPX** (`0.28.1`) | HTTP client required by FastAPI's `TestClient` | [www.python-httpx.org](https://www.python-httpx.org/) |
 | **Docker & Docker Compose** | Reproducible containerized deployment with public model caching | [docs.docker.com/compose](https://docs.docker.com/compose/) |
 
-> **Dependency Compatibility Note:** `torch==2.8.0`, `torchaudio==2.8.0`, and `speechbrain==1.1.2` are pinned together to avoid `torchaudio >= 2.9` `torchcodec` binary coupling and older SpeechBrain (`<= 1.0.3`) `torchaudio.list_audio_backends()` / `huggingface_hub` (`use_auth_token`) breakages.
+> **Dependency Compatibility Note:** `torch==2.8.0` and `torchaudio==2.8.0` remain pinned for the gender classifier to avoid `torchaudio >= 2.9` `torchcodec` binary coupling. Language identification uses `faster-whisper==1.2.1` and does not require SpeechBrain.
 
 ---
 
@@ -69,13 +69,13 @@ voice-attribute-assessment/
 │   ├── models.py        # Strict Pydantic v2 response contracts
 │   ├── audio.py         # FFmpeg decoding, ephemeral M4A fallback, SciPy resampling, waveform normalization
 │   ├── quality.py       # Lightweight NumPy signal quality scoring (good | degraded | insufficient)
-│   ├── language.py      # SpeechBrain VoxLingua107 language identification & unknown gating
+│   ├── language.py      # Whisper language identification & unknown gating
 │   ├── gender.py        # MIT-licensed ECAPA perceived vocal gender classification & unknown gating
 │   ├── inference.py     # Predictor coordinating shared-waveform independent inference
 │   └── streaming.py     # WebSocket chunk buffering, reordering, and non-overlapping progressive inference
 ├── frontend/            # React 19 + TypeScript + Vite dashboard + nginx.conf, Dockerfile & vercel.json
 ├── evaluation/          # Dataset loaders, metrics/calibration calculators, report formatter, metadata docs
-├── tests/               # Backend pytest suite (152 tests across 11 modules)
+├── tests/               # Backend pytest suite (154 tests across 11 modules)
 ├── samples/
 │   └── README.md        # Instructions for sourcing local test audio (not shipped)
 ├── requirements.txt     # Pinned Python dependencies
@@ -107,7 +107,7 @@ source .venv/bin/activate
 
 ### 2. FFmpeg Installation & Verification
 
-**FFmpeg** is a required system dependency (not installed via `pip`). On Debian/Ubuntu Linux, `libsndfile1` is also required by `soundfile` (a SpeechBrain dependency).
+**FFmpeg** is a required system dependency (not installed via `pip`). On Debian/Ubuntu Linux, `libsndfile1` is also installed in the Docker image for audio I/O compatibility.
 
 ```bash
 # macOS
@@ -137,8 +137,11 @@ Optional cache environment variables are documented in `.env.example`:
 ```dotenv
 HF_HOME=.cache/huggingface
 TORCH_HOME=.cache/torch
-SPEECHBRAIN_CACHE_DIR=.cache/speechbrain
+WHISPER_CACHE_DIR=.cache/whisper
 HF_HUB_DISABLE_TELEMETRY=1
+LANGUAGE_MODEL_SOURCE=small
+LANGUAGE_COMPUTE_TYPE=int8
+INFERENCE_TIMEOUT_SECONDS=60
 ```
 
 If desired for local runs, copy `.env.example` to `.env` (`.env` is gitignored) or export those variables in your shell so downloaded weights are cached cleanly inside the workspace or a mounted volume.
@@ -216,7 +219,7 @@ curl -X POST http://localhost:3000/analyze \
 Tests use `pytest` (backend) and `vitest` (frontend).
 
 ```bash
-# Run the full backend test suite (152 tests; runs offline when models are cached)
+# Run the full backend test suite (154 tests; runs offline when models are cached)
 HF_HUB_OFFLINE=1 .venv/bin/pytest -q
 
 # Run frontend unit tests & production build
@@ -228,7 +231,7 @@ cd frontend && npm run test:run && npm run build
 ## Known Limitations
 
 - **Age bracket unimplemented:** `age_bracket` intentionally remains `{"prediction": "unknown", "confidence": 0.0}`.
-- **Uncalibrated confidence scores:** Both models emit raw/exponentiated softmax posteriors rather than statistically calibrated probabilities; scores indicate relative model preference, not correctness guarantees.
+- **Uncalibrated confidence scores:** Language scores are Whisper language probabilities and gender scores are softmax posteriors; neither is a statistically calibrated probability or a correctness guarantee.
 - **Perceived vocal gender & dataset bias:** `JaesungHuh/voice-gender-classifier` estimates perceived vocal gender (`male`/`female`/`unknown`) from VoxCeleb2 celebrity interviews (adult, English-skewed speech) and never determines gender identity.
 - **Short progressive chunks:** During streaming (`WS /ws/analyze`), very short early chunks (~1.0 s) can produce transient language misclassifications before stabilizing as more speech accumulates (e.g., 5.0 s).
 - **Public evaluation corpora not bundled in git:** `evaluation/public_dataset/` is gitignored. A local Common Voice 22.0 test extract can live there for offline runs, but the audio is never committed. VoxCeleb remains optional and gated.
@@ -238,7 +241,7 @@ cd frontend && npm run test:run && npm run build
 ## Docker & Docker Compose
 
 The application runs as two lightweight services over an isolated bridge network (`voice_net`) with zero unnecessary databases or queues:
-- **`api`** (`Dockerfile`, `python:3.12-slim-bookworm`, non-root `10001:10001`, port `8000`): Runs FastAPI + FFmpeg + SpeechBrain + ECAPA Gender, persists only downloaded pretrained weights in `model_cache:/app/.cache`, and uses ephemeral `tmpfs` `/tmp` so uploaded caller audio is never stored on disk.
+- **`api`** (`Dockerfile`, `python:3.12-slim-bookworm`, non-root `10001:10001`, port `8000`): Runs FastAPI + FFmpeg + Whisper language detection + ECAPA Gender, persists only downloaded pretrained weights in `model_cache:/app/.cache`, and uses ephemeral `tmpfs` `/tmp` so uploaded caller audio is never stored on disk.
 - **`frontend`** (`frontend/Dockerfile`, `node:22-alpine` -> `nginx:1.27-alpine`, port `3000`): Serves the built React/Vite dashboard and reverse-proxies `/analyze`, `/healthz`, `/readyz`, and `/ws/` to `http://api:8000` (waits on `api` via `depends_on: condition: service_healthy`).
 
 ```bash
@@ -289,10 +292,13 @@ Browser -> Vercel dashboard -> Railway POST /analyze
 CORS_ORIGINS=https://your-app.vercel.app
 HF_HOME=/app/.cache/huggingface
 TORCH_HOME=/app/.cache/torch
-SPEECHBRAIN_CACHE_DIR=/app/.cache/speechbrain
+WHISPER_CACHE_DIR=/app/.cache/whisper
 HF_HUB_DISABLE_TELEMETRY=1
+LANGUAGE_MODEL_SOURCE=small
+LANGUAGE_COMPUTE_TYPE=int8
 LANGUAGE_MIN_CONFIDENCE=0.45
 LANGUAGE_MIN_MARGIN=0.05
+INFERENCE_TIMEOUT_SECONDS=60
 GENDER_MIN_CONFIDENCE=0.60
 GENDER_DEGRADED_MIN_CONFIDENCE=0.75
 RAILWAY_RUN_UID=0
@@ -301,7 +307,7 @@ RAILWAY_HEALTHCHECK_TIMEOUT_SEC=600
 
 Replace the Vercel origin after the frontend is live. Add preview URLs too if needed, comma-separated.
 
-4. Allocate at least 2 GB RAM, preferably 4 GB. CPU PyTorch plus both models need that headroom.
+4. Allocate at least 4 GB RAM. Whisper `small` plus the gender model need that headroom on CPU. First boot downloads Whisper `small` into the `/app/.cache` volume. `/readyz` stays 503 until that load finishes.
 5. Attach a volume mounted at `/app/.cache` so downloaded weights survive restarts. `RAILWAY_RUN_UID=0` is required because the image runs as non-root and Railway volumes mount as root.
 6. Generate a public domain, then set the health check path to `/readyz`. `/healthz` only proves the process is up; `/readyz` stays 503 until the models are loaded.
 7. Confirm:
@@ -377,7 +383,7 @@ Clients can stream audio chunks continuously over `WS /ws/analyze` without break
   EVAL_COMMON_VOICE_DIR=evaluation/public_dataset/common_voice_eval \
     .venv/bin/python evaluation/scripts/run_evaluation.py
   ```
-- **What it measures:** Evaluates language identification (`SpeechBrain VoxLingua107`) and perceived vocal gender (`JaesungHuh/voice-gender-classifier`) independently on locally extracted public datasets—reporting accuracy, macro/weighted precision/recall/F1, per-class breakdown, confusion matrix, unknown rate, coverage, selective accuracy, ECE, Brier scores ([scikit-learn calibration](https://scikit-learn.org/stable/modules/calibration.html)), latency percentiles, and skipped counts without fabricating metrics or auto-downloading corpora.
+- **What it measures:** Evaluates language identification (faster-whisper `small`) and perceived vocal gender (`JaesungHuh/voice-gender-classifier`) independently on locally extracted public datasets—reporting accuracy, macro/weighted precision/recall/F1, per-class breakdown, confusion matrix, unknown rate, coverage, selective accuracy, ECE, Brier scores ([scikit-learn calibration](https://scikit-learn.org/stable/modules/calibration.html)), latency percentiles, and skipped counts without fabricating metrics or auto-downloading corpora.
 - **Reports & Privacy:** Writes separate JSON reports and a side-by-side summary into `evaluation/reports/` (gitignored). See `evaluation/metadata/README.md` for Mozilla Common Voice (CC0 1.0) and VoxCeleb (non-commercial research-only) download and extraction instructions. The measured Common Voice run is summarized at the end of this README.
 
 ---
@@ -404,15 +410,15 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
 
 ## Language Confidence Score & Unknown Handling (`app/language.py`)
 
-`speechbrain/lang-id-voxlingua107-ecapa` uses `speechbrain.lobes.models.Xvector.Classifier`, whose final layer is `Softmax(apply_log=True)`. Thus `classify_batch()` emits log-softmax scores (`<= 0.0`). `app/language.py` validates finiteness/range and converts the top score via `exp(score)` into `[0.0, 1.0]`.
+faster-whisper `detect_language()` returns a probability distribution over Whisper language tokens for the first 30 seconds of 16 kHz audio. `app/language.py` validates finiteness/range and uses the top probability as the confidence score in `[0.0, 1.0]`.
 
-- **What it represents:** An **uncalibrated softmax posterior score** produced by the model across the 107 VoxLingua107 classes—not a statistically calibrated guarantee of accuracy.
-- **Threshold selection (`LANGUAGE_MIN_CONFIDENCE=0.45`, `LANGUAGE_MIN_MARGIN=0.05`):** Across 107 classes (uniform baseline `1/107 ≈ 0.0093`), clean single-language utterances typically score `0.65–0.99`. Below `0.45` (or when the top-1 minus top-2 margin is `< 0.05`), probability mass is dispersed across candidates. Raising `LANGUAGE_MIN_CONFIDENCE` increases precision at the cost of more `"unknown"` responses; `0.45` filters uncertain predictions while preserving clear matches.
+- **What it represents:** An **uncalibrated Whisper language probability**—not a statistically calibrated guarantee of accuracy.
+- **Threshold selection (`LANGUAGE_MIN_CONFIDENCE=0.45`, `LANGUAGE_MIN_MARGIN=0.05`):** Clean single-language utterances typically score well above `0.45`. Below `0.45` (or when the top-1 minus top-2 margin is `< 0.05`), probability mass is dispersed across candidates. Raising `LANGUAGE_MIN_CONFIDENCE` increases precision at the cost of more `"unknown"` responses; `0.45` filters uncertain predictions while preserving clear matches.
 - **Why `"unknown"` occurs (distinct from noisy audio):**
   - `audio_quality == "insufficient"`: silent, too-short, heavily clipped, or corrupted recordings never run through inference (`language="unknown"`, `confidence=0.0`).
-  - `below_confidence_threshold` / `ambiguous_prediction` / `unsupported_language`: even on `"good"` audio, low confidence or narrow top-2 margins can reflect **ambiguous speech** (code-switching, closely related languages) or an **unsupported language/dialect** outside VoxLingua107—these return `language="unknown"`, `confidence=0.0` rather than forcing a noisy guess.
-  - `invalid_model_output`: `NaN`, `+/-Inf`, malformed labels, or out-of-range positive log scores are rejected to `language="unknown"`, `confidence=0.0`.
-- **Configuration:** Override via `LanguageConfig.from_env()` env vars (`LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_MIN_MARGIN`, `LANGUAGE_SUPPORTED_CODES`). Canonical ISO-639 codes are enforced (e.g. legacy `iw` -> `he`, `jw` -> `jv`).
+  - `below_confidence_threshold` / `ambiguous_prediction` / `unsupported_language`: even on `"good"` audio, low confidence or narrow top-2 margins can reflect **ambiguous speech** (code-switching, closely related languages) or an unsupported language/dialect—these return `language="unknown"`, `confidence=0.0` rather than forcing a noisy guess.
+  - `invalid_model_output`: `NaN`, `+/-Inf`, malformed labels, or out-of-range probabilities are rejected to `language="unknown"`, `confidence=0.0`.
+- **Configuration:** Override via `LanguageConfig.from_env()` env vars (`LANGUAGE_MODEL_SOURCE`, `LANGUAGE_COMPUTE_TYPE`, `WHISPER_CACHE_DIR`, `LANGUAGE_MIN_CONFIDENCE`, `LANGUAGE_MIN_MARGIN`, `LANGUAGE_SUPPORTED_CODES`). Canonical ISO-639 codes are enforced (e.g. legacy `iw` -> `he`, Whisper `jw` -> `jv`).
 
 ## Troubleshooting
 
@@ -424,10 +430,12 @@ All thresholds in `QualityThresholds` can be overridden via `QUALITY_*` environm
   Install FFmpeg via your OS package manager (`brew install ffmpeg` on macOS, `sudo apt-get install -y ffmpeg` on Debian/Ubuntu) and confirm `ffmpeg -version` succeeds.
 - **`OSError: sndfile library not found` on Linux:**
   Install `libsndfile1` (`sudo apt-get install -y libsndfile1`), which is already included in `Dockerfile`.
-- **SpeechBrain / TorchAudio / Hugging Face import errors (`list_audio_backends` or `use_auth_token`):**
-  Ensure you are using the exact pinned versions in `requirements.txt` (`torch==2.8.0`, `torchaudio==2.8.0`, `speechbrain==1.1.2`).
+- **Torch / faster-whisper / Hugging Face import errors:**
+  Ensure you are using the exact pinned versions in `requirements.txt` (`torch==2.8.0`, `torchaudio==2.8.0`, `faster-whisper==1.2.1`).
 - **Hugging Face download or permission errors in Docker:**
-  Confirm outbound HTTPS access to `huggingface.co` for public model weights and that `HF_HOME` / `SPEECHBRAIN_CACHE_DIR` point to a writable directory (`/app/.cache` in Docker).
+  Confirm outbound HTTPS access to `huggingface.co` for public model weights and that `HF_HOME` / `WHISPER_CACHE_DIR` point to a writable directory (`/app/.cache` in Docker).
+- **`Language inference timed out` on first request or long clips:**
+  Whisper is slower than the previous ECAPA language model. Keep `INFERENCE_TIMEOUT_SECONDS=60` and at least 4 GB RAM.
 
 
 
@@ -457,7 +465,7 @@ flowchart TB
 
             subgraph Infer["Independent Inference Coordinator (app/inference.py)"]
                 Gate{"quality ==<br/>insufficient?"}
-                Lang["app/language.py<br/>SpeechBrain VoxLingua107 ECAPA<br/>log-softmax -> exp() · min_conf=0.45 · margin=0.05"]
+                Lang["app/language.py<br/>faster-whisper small (MIT)<br/>language probability · min_conf=0.45 · margin=0.05"]
                 Gen["app/gender.py<br/>JaesungHuh/voice-gender-classifier (MIT)<br/>logits -> softmax · min_conf=0.60 / 0.75"]
                 Age["age_bracket<br/>(Out of Scope -> unknown, 0.0)"]
             end
@@ -465,7 +473,7 @@ flowchart TB
             Resp["Pydantic v2 Schema Guard (app/models.py)<br/>AnalyzeResponse / WS partial & final events<br/>contact_id · gender · age_bracket · language · processing_ms · audio_quality"]
         end
 
-        Cache[("model_cache Volume<br/>/app/.cache (HF & SpeechBrain weights)<br/>No caller audio persisted")]
+        Cache[("model_cache Volume<br/>/app/.cache (HF, Torch, and Whisper weights)<br/>No caller audio persisted")]
     end
 
     subgraph Eval["Offline Evaluation Harness (evaluation/scripts/)"]
@@ -525,9 +533,9 @@ On a narrow screen the same console folds into a single column. The menu opens t
 
 ### Analysis result
 
-After a successful run, the stage confirms that analysis is complete and the attribute panel fills with the live backend response. In this capture the clip is classified as English at 99.3% and Female at 99.6%, with Good audio quality, processing time, and a contact ID, plus a clear path to analyze another recording.
+After a successful run, the stage confirms that analysis is complete and the attribute panel fills with the live backend response. In this capture the clip is classified as Hindi at 70.0% and Male at 98.8%, with Good audio quality, processing time, and a contact ID, plus a clear path to analyze another recording.
 
-![Voxline analysis result showing English, Female, Good quality, and confidence scores](.impeccable/review/result.png)
+![Voxline analysis result showing Hindi, Male, Good quality, and confidence scores](.impeccable/review/result.png)
 
 ---
 
@@ -551,7 +559,7 @@ VoxCeleb was not included. That corpus is gated, non-commercial, and unnecessary
 
 ## Evaluation report
 
-Measured on 20 December 2026 with the repository harness. Language identification and perceived vocal gender were scored separately. Unknown predictions are never counted as correct. Confidence values are uncalibrated softmax scores.
+Measured on 20 December 2026 with the repository harness. Language identification and perceived vocal gender were scored separately. Unknown predictions are never counted as correct. Language confidence values are uncalibrated Whisper language probabilities; gender confidence values are uncalibrated softmax scores.
 
 Reproduce the reported subset run:
 
@@ -564,24 +572,24 @@ EVAL_COMMON_VOICE_DIR=evaluation/public_dataset/common_voice_eval \
 
 | Dataset | Task | Samples | Accuracy | Selective accuracy | Macro F1 | Coverage | Unknown rate | ECE |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Common Voice 22.0 | Language | 400 | 48.50% | 65.76% | 0.6447 | 73.75% | 26.25% | 0.118 |
+| Common Voice 22.0 | Language | 400 | 82.50% | 94.83% | 0.8936 | 87.00% | 13.00% | 0.071 |
 | Common Voice 22.0 | Gender | 400 | 92.25% | 95.10% | 0.9364 | 97.00% | 3.00% | 0.027 |
 
 Three clips were marked `insufficient` by the audio-quality gate and returned as unknown.
 
 ### Language identification
 
-SpeechBrain VoxLingua107 was precise when it committed to one of the five languages, and it abstained on 105 clips. High-confidence scores were the most reliable: clips in the 0.80–1.00 band reached 86.25% accuracy.
+faster-whisper `small` identified 330 of 400 clips correctly and abstained on 52 clips. High-confidence scores were the most reliable: clips in the 0.80–1.00 band reached 98.87% accuracy.
 
 | Language | Support | Precision | Recall | F1 | Correct |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| German | 80 | 1.0000 | 0.4750 | 0.6441 | 38 |
-| English | 80 | 0.9600 | 0.3000 | 0.4571 | 24 |
-| Spanish | 80 | 1.0000 | 0.5750 | 0.7302 | 46 |
-| French | 80 | 1.0000 | 0.5625 | 0.7200 | 45 |
-| Hindi | 80 | 0.9762 | 0.5125 | 0.6721 | 41 |
+| German | 80 | 0.9848 | 0.8125 | 0.8904 | 65 |
+| English | 80 | 0.9054 | 0.8375 | 0.8701 | 67 |
+| Spanish | 80 | 1.0000 | 0.9250 | 0.9610 | 74 |
+| French | 80 | 1.0000 | 0.7875 | 0.8811 | 63 |
+| Hindi | 80 | 1.0000 | 0.7625 | 0.8652 | 61 |
 
-Mean latency was 95.3 ms per clip (p50 94.0 ms, p95 119.0 ms).
+Mean latency was 635.3 ms per clip (p50 631.0 ms, p95 688.0 ms).
 
 ### Perceived vocal gender
 
@@ -592,7 +600,7 @@ The ECAPA gender classifier matched the volunteer Common Voice labels on 369 of 
 | Female | 189 | 7 | 4 |
 | Male | 12 | 180 | 8 |
 
-Mean latency was 81.6 ms per clip (p50 81.0 ms, p95 96.1 ms). Clips scored at 0.80 or higher reached 96.03% accuracy.
+Mean latency was 88.4 ms per clip (p50 87.0 ms, p95 105.0 ms). Clips scored at 0.80 or higher reached 96.03% accuracy.
 
 
 

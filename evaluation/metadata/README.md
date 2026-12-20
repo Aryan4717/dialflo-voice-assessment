@@ -15,7 +15,7 @@ This directory documents the publicly available speech datasets used by `evaluat
 - **Dataset Versions:** Scripted Speech (SCS) releases up to **v28.0** (296 languages; older v4–v20+ corpora share the same TSV layout with minor column additions such as `accents`, `sentence_id`, and `sentence_domain`).
 - **License:** **CC0 1.0 Universal (Public Domain)** — free for commercial and non-commercial evaluation without attribution restrictions (pipeline tooling is MPL-2.0).
 - **Available Labels:**
-  - `locale`: BCP-47 language tag (`en`, `es`, `hi`, `zh-CN`, `pt-BR`, etc.), mapped by `map_common_voice_locale()` to canonical VoxLingua107 ISO-639 codes (`en`, `es`, `hi`, `zh`, `pt`, `iw` -> `he`, `jw` -> `jv`).
+  - `locale`: BCP-47 language tag (`en`, `es`, `hi`, `zh-CN`, `pt-BR`, etc.), mapped by `map_common_voice_locale()` to canonical ISO-639 codes (`en`, `es`, `hi`, `zh`, `pt`, `iw` -> `he`, `jw` -> `jv`).
   - `client_id`: Hashed speaker identifier used by official splits (`train.tsv`, `dev.tsv`, `test.tsv`) and `create_speaker_independent_split()` to ensure **zero speaker overlap**.
   - `gender` & `age`: Optional volunteer self-reported labels (available on subsets of `validated.tsv` / `test.tsv` under CC0, useful when evaluating gender without VoxCeleb's commercial restrictions).
 - **Expected Extraction Location:**

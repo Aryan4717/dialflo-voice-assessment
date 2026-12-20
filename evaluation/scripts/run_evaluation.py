@@ -21,7 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import speechbrain  # noqa: E402
+import faster_whisper  # noqa: E402
 import torch  # noqa: E402
 
 from app.audio import AudioValidationError, ingest_audio  # noqa: E402
@@ -133,8 +133,8 @@ def evaluate_language_samples(
         task="language",
         split=split,
         evaluated_at=utc_now_iso(),
-        model_name=identifier.source,
-        model_version=f"speechbrain=={speechbrain.__version__} (torch=={torch.__version__})",
+        model_name=f"faster-whisper/{identifier.source}",
+        model_version=f"faster-whisper=={faster_whisper.__version__} (compute_type={identifier.compute_type})",
         speaker_independent=speaker_independent,
         unique_speakers=len(speakers) if speakers else None,
         total_samples=total_samples,
@@ -145,8 +145,8 @@ def evaluate_language_samples(
         calibration=compute_calibration_metrics(records, n_bins=n_bins),
         latency=compute_latency_summary(latencies),
         notes=(
-            "Evaluates SpeechBrain VoxLingua107 ECAPA-TDNN independently on language labels.",
-            "Unknown predictions are never counted as correct; confidence scores are uncalibrated softmax posteriors.",
+            "Evaluates Whisper language detection independently on language labels.",
+            "Unknown predictions are never counted as correct; confidence scores are Whisper language probabilities.",
         ),
     )
 

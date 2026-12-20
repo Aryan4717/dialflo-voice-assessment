@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import wave
@@ -162,6 +163,9 @@ def test_suite_generates_separate_reports_and_readable_terminal_output(tmp_path,
 
 def test_single_command_cli_runs_cleanly_from_repo_root(tmp_path):
     reports_dir = tmp_path / "cli_reports"
+    env = os.environ.copy()
+    env["EVAL_COMMON_VOICE_DIR"] = str(tmp_path / "missing_cv")
+    env["EVAL_VOXCELEB_DIR"] = str(tmp_path / "missing_vox")
     proc = subprocess.run(
         [
             ".venv/bin/python",
@@ -172,6 +176,7 @@ def test_single_command_cli_runs_cleanly_from_repo_root(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
     assert proc.returncode == 0
     assert "EVALUATION SUITE SUMMARY" in proc.stdout

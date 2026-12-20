@@ -20,7 +20,7 @@ const STATUS_COPY: Record<AnalysisStatus, { title: string; subtitle: string }> =
   },
   loading: {
     title: "Analyzing voice attributes...",
-    subtitle: "Decoding stream, scoring signal quality, and running VoxLingua107 ECAPA.",
+    subtitle: "Decoding stream, scoring signal quality, and running Whisper language detection.",
   },
   success: {
     title: "Analysis complete",

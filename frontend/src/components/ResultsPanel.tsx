@@ -163,7 +163,7 @@ export function ResultsPanel({
                   />
                 </div>
                 <p className="attribute-footnote">
-                  Uncalibrated softmax posterior score from SpeechBrain VoxLingua107.
+                  Uncalibrated Whisper language probability from faster-whisper.
                 </p>
               </>
             )}
