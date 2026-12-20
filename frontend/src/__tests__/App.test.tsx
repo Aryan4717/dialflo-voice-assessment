@@ -36,10 +36,6 @@ describe("Atrium Voice Attribute Dashboard", () => {
     expect(screen.getByRole("heading", { name: /Caller Attribute Analysis/i })).toBeInTheDocument();
     expect(screen.getByText(/No analysis results yet/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Analyze Recording/i })).toBeDisabled();
-
-    await waitFor(() => {
-      expect(screen.getByText(/API Online · Model Ready/i)).toBeInTheDocument();
-    });
   });
 
   it("validates invalid dropped files and displays file metadata for valid uploads", async () => {

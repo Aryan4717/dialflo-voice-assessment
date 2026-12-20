@@ -14,11 +14,6 @@ export interface AnalyzeResponse {
   audio_quality: AudioQuality;
 }
 
-export interface ReadinessResponse {
-  ready: boolean;
-  models: Record<string, "ready" | "unavailable">;
-}
-
 export interface SelectedAudioMeta {
   file: File;
   name: string;

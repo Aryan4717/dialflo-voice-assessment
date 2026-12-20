@@ -49,14 +49,14 @@ export function AudioRecorder({
   const hasRecording = recordingStatus === "recorded" && Boolean(recordedFile);
 
   return (
-    <div className="recorder-panel" role="region" aria-label="Microphone recorder">
+    <div className="recorder-panel session-panel" role="region" aria-label="Microphone recorder">
       <div className="recorder-status-bar">
         <div className="recorder-status-left">
           <span className={badge.className}>
             {isRecording && <span className="rec-live-dot" aria-hidden="true" />}
             {badge.label}
           </span>
-          <span className="recorder-timer" aria-label="Recording duration">
+          <span className="recorder-timer" role="timer" aria-label="Recording duration">
             {formatTimer(durationSec)}
           </span>
         </div>
@@ -68,7 +68,7 @@ export function AudioRecorder({
         {!isRecording && !hasRecording && (
           <button
             type="button"
-            className="btn btn-blaze"
+            className="btn btn-accent"
             onClick={onStartRecording}
             disabled={isRequesting || isAnalyzing}
           >
